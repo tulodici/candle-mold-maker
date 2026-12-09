@@ -3,5 +3,7 @@ manifold3d>=3.0
 shapely>=2.0
 numpy
 scipy
+networkx      # trimesh needs networkx + lxml to write the 3MF plate file
+lxml
 rtree
 matplotlib
