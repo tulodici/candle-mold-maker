@@ -15,7 +15,7 @@ EXPECTED = {"pillar_dome": 2, "holes_3": 3, "holes_4": 4, "holes_6": 6, "twisted
 # planes method: no radial split works; must find planes with a clean removal order
 PLANES = {  # name: (settings, limits)
     "hooded_head": (dict(symmetry="off", max_pieces=8), dict(max_wax_mm3=3.0, max_piece_mm3=0.5)),
-    "hooded_head_sym4": (dict(), dict(max_wax_mm3=25.0, max_piece_mm3=0.5, symmetric=True, max_pieces=4)),
+    "hooded_head_sym4": (dict(), dict(max_wax_mm3=30.0, max_piece_mm3=0.5, symmetric=True, max_pieces=4)),
 }
 
 tmp = Path(tempfile.mkdtemp())

@@ -85,6 +85,15 @@ Some models can't be molded with vertical cuts around the wick, for example a fa
 
 Outputs gain `parting_planes.png`, which shows the model coloured by piece, with the parting faces and pull arrows. They also gain `parting_planes.json`, with every plane and half-space plus each piece's pull direction, in case you want to rebuild the split in CAD. Each piece is exported for printing lying on a flat face inside its release cone where possible, so its cavity faces up.
 
+**Obvious planes first.** The planes method searches in two tiers:
+
+1. **Obvious planes:** only vertical planes through the wick axis and level (horizontal) cuts.
+2. **Tilted planes:** any angle and position, fine-tuned. This runs only if the obvious planes don't release cleanly. Its result is used only if it locks at least `--tilt-gain` percentage points (default 0.5) *and* 20% less of the surface. Otherwise the obvious planes are kept.
+
+The log and `report.json` (`plane_tier`) say which tier was used and why. `--tilt off` uses obvious planes only; `--tilt on` skips straight to tilted planes. Examples:
+- The cactus keeps obvious planes: tilted ones free nothing more.
+- The character head needs tilted ones: the obvious planes leave 10.4% locked against 1.9% for tilted, because its ears sit off the wick line and its brim needs a 30° cut.
+
 **Symmetric splits (default for symmetric models).** If the model is mirror-symmetric, the tool finds the mirror plane and searches only symmetric layouts with at most `--max-pieces` pieces (default 4):
 
 | Layout | Pieces |
@@ -154,6 +163,8 @@ A small locked fraction (≲ 0.5%) is usually fine. Paraffin and soy shrink 5–
 | `--method` | auto | `auto` (radial if clean, else planes), `radial`, `planes` |
 | `--pieces` | auto | Radial method: `auto` or `2`–`6` |
 | `--max-pieces` | 4 | Upper limit on pieces, for both methods |
+| `--tilt` | auto | `auto`: obvious planes first, tilted only if clearly better; `off`: obvious only; `on`: tilted only |
+| `--tilt-gain` | 0.5 | How many percentage points less locked area tilted planes must achieve to replace obvious ones (and at least 20% less) |
 | `--symmetry` | auto | Planes method: `auto` uses a mirror-symmetric split when the model is mirror-symmetric (95% of points within ~0.5 mm of their mirror image); `on` forces one; `off` uses free-form planes |
 | `--orient` | base-up | `base-up` flips a standing candle; `as-is` uses the STL orientation (pour face must be +Z) |
 | `--wall` | 6 | Min. wall around the cavity, mm |
@@ -215,7 +226,7 @@ A job fails only if a model can't be processed at all, for example a non-waterti
 | `holes_3.stl`: 3 radial blind holes at 120° | 3 pieces (2 → 4.0%, 4 → 3.1%) |
 | `holes_4.stl`: 4 radial blind holes at 90° | 4 pieces (2 → 4.7%, 3 → 5.1%) |
 | `holes_6.stl`: 6 radial holes at 60° | 6 pieces (radial, with `--max-pieces 6`) |
-| `hooded_head.stl`: recessed face under a tilted brim | No radial split works. Free-form planes (`--symmetry off --max-pieces 8`): 7 pieces, no piece collisions, ≤ 2 mm³ wax contact. Default (symmetric, ≤ 4 pieces): layout G, no collisions, ~15 mm³ wax contact |
+| `hooded_head.stl`: recessed face under a tilted brim | No radial split works. Free-form planes (`--symmetry off --max-pieces 8`): 7 pieces, no piece collisions, ≤ 2 mm³ wax contact. Default (symmetric, ≤ 4 pieces): obvious planes kept, no collisions, ~26 mm³ wax contact |
 | `twisted_flutes.stl`: 8 flutes, 45° twist, 156k tris | 4 pieces, 0.17%; runs in ~4 s |
 
 On every rigid case the pieces are watertight, overlap by 0 mm³, and print with no overhangs inside the cavity.

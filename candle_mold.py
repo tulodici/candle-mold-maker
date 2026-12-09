@@ -124,8 +124,10 @@ class Settings:
     method: str = "auto"          # auto | radial | planes
     pieces: str = "auto"          # auto | 2..6   (radial method)
     max_pieces: int = 4           # upper limit on pieces (both methods)
-    symmetry: str = "auto"        # auto | on | off
-    plate: str = "256x256"        # build plate size for the all-pieces file (mm), "" = skip  (planes method: mirror-symmetric split)
+    symmetry: str = "auto"        # auto | on | off  (planes method: mirror-symmetric split)
+    tilt: str = "auto"            # auto: obvious planes first, tilted only if clearly better | off | on
+    tilt_gain: float = 0.5        # tilted planes must lock >= this many % points (and 20%) less
+    plate: str = "256x256"        # build plate size for the all-pieces file (mm), "" = skip
     orient: str = "base-up"       # base-up | as-is
     wall: float = 6.0             # min wall around the cavity (mm)
     floor: float = 5.0            # mold floor under the candle tip (mm)
@@ -160,6 +162,8 @@ class Report:
     warnings: list = field(default_factory=list)
     method: str = ""
     symmetry: dict = field(default_factory=dict)
+    plane_tier: str = ""
+    layout: str = ""
     plate: dict = field(default_factory=dict)
     pieces_detail: list = field(default_factory=list)
     plane_search: list = field(default_factory=list)
@@ -774,11 +778,14 @@ def make_mold_planes(tm, M_model, out: Path, s: Settings, rep: Report) -> Report
           f"{', mirror-symmetric' if sym else ''}):")
     cells, order, ifaces, table = parting.solve(
         wax_an_t, bmin, bmax, k_max=s.max_pieces, samples=s.samples,
-        tol=s.undercut_tol, seed=s.seed, log=print, symmetry=sym)
+        tol=s.undercut_tol, seed=s.seed, log=print, symmetry=sym,
+        tilt=s.tilt, tilt_gain=(s.tilt_gain / 100, 0.2))
+    rep.plane_tier = getattr(cells, "tier", "")
+    rep.layout = getattr(cells, "layout", "") or ""
     pts, nrm, V, Hm, dirs = cells.samples
     rep.plane_search = table
     rep.chosen_pieces = cells.K
-    rep.undercut_by_pieces = {str(t["pieces"]): {"undercut_area_pct": t["locked_pct"]} for t in table}
+    rep.undercut_by_pieces = {str(cells.K): {"undercut_area_pct": round(100 * cells.violation, 2)}}
     if order is None:
         rep.warnings.append("No collision-free removal order found for the parting planes; "
                             "pieces are exported but may bind against each other.")
@@ -1160,6 +1167,8 @@ def parse_args(argv=None):
             ap.add_argument(flag, default=v, choices=["auto"] + [str(n) for n in RADIAL_COUNTS])
         elif f == "orient":
             ap.add_argument(flag, default=v, choices=["base-up", "as-is"])
+        elif f == "tilt":
+            ap.add_argument(flag, default=v, choices=["auto", "on", "off"])
         elif f == "symmetry":
             ap.add_argument(flag, default=v, choices=["auto", "on", "off"])
         elif f == "method":
@@ -1187,7 +1196,7 @@ def main(argv=None):
               f"demold overlap wax {dct['wax_overlap_mm3_at_0_5mm']} mm3 / pieces "
               f"{dct['piece_overlap_mm3_at_0_5mm']} mm3, flat on bed: {dct['print_flat_on_bed']}, "
               f"overhang {dct.get('print_overhang_cm2')} cm2 (cavity {dct.get('print_cavity_overhang_cm2')})")
-    print(f"=> {rep.method}: {rep.chosen_pieces}-piece mold, pour: {rep.pour_mode}, keys: {rep.keys_placed}, "
+    print(f"=> {rep.method}{' (' + rep.plane_tier + ' planes' + (', layout ' + rep.layout if rep.layout else '') + ')' if rep.plane_tier else ''}: {rep.chosen_pieces}-piece mold, pour: {rep.pour_mode}, keys: {rep.keys_placed}, "
           f"mold {rep.mold_dims_mm} mm, {rep.mold_volume_cm3} cm3 filament")
     for w in rep.warnings:
         print("WARNING:", w)

@@ -152,7 +152,7 @@ class Cells:
 
 
 def bsp_cells(pts, V, dirs, S=None, k_max=6, tol_pts=0, n_normals=120, n_offsets=24,
-              min_frac=0.03, beam=(3, 2, 2, 1, 1, 1), log=None):
+              min_frac=0.03, beam=(3, 2, 2, 1, 1, 1), log=None, obvious=False):
     """Recursive plane splits. A node becomes a piece when one direction releases
     all its samples (<= tol_pts violations).
 
@@ -230,6 +230,17 @@ def bsp_cells(pts, V, dirs, S=None, k_max=6, tol_pts=0, n_normals=120, n_offsets
 
     def candidates(mask):
         idx = np.where(mask)[0]
+        if obvious:   # vertical planes through the wick axis + level cuts, no tilting
+            a = np.radians(np.arange(0, 180, 2.5))
+            lv = np.quantile(pts[idx, 2], np.linspace(0.04, 0.96, 48))
+            nrm_o = np.vstack([np.c_[np.cos(a), np.sin(a), np.zeros_like(a)], np.tile([0, 0, 1.0], (len(lv), 1))])
+            off_o = np.r_[np.zeros(len(a)), lv]
+            sc, L_, R_ = score_planes(mask, nrm_o, off_o)
+            out = []
+            for c in np.argsort(sc)[:4]:
+                if np.isfinite(sc[c]):
+                    out.append((sc[c], nrm_o[c], float(off_o[c]), L_[:, c], R_[:, c]))
+            return out
         q = np.linspace(0.04, 0.96, n_offsets)
         offs = np.quantile(proj[idx], q, axis=0)
         nrm_flat = np.tile(normals, (n_offsets, 1))
@@ -441,12 +452,18 @@ def demold_order(cells: Cells, dirs, ifaces):
 
 
 def solve(mesh_an: trimesh.Trimesh, bmin, bmax, k_max=6, samples=5000,
-          n_half_dirs=200, tol=0.002, seed=1, log=print, symmetry=None):
-    """Full search. Returns (best Cells, demold order, table of tried options)."""
+          n_half_dirs=200, tol=0.002, seed=1, log=print, symmetry=None,
+          tilt="auto", tilt_gain=(0.005, 0.2)):
+    """Plane search in tiers.
+      obvious  only vertical planes through the wick axis and level cuts
+      tilted   any plane (tilted, off-axis), refined
+    tilt="auto": the tilted tier runs only if the obvious one isn't clean, and is
+    used only if it locks at least tilt_gain = (absolute fraction, relative
+    fraction) less of the surface. "off": obvious only. "on": tilted only.
+    Returns (best Cells, demold order, interfaces, table of tried options)."""
     pts, fidx = trimesh.sample.sample_surface(mesh_an, samples, seed=seed)
     nrm = mesh_an.face_normals[fidx]
-    # ignore the free top of the pour opening (outside the mold block)
-    keep = pts[:, 2] < bmax[2] - 1e-3
+    keep = pts[:, 2] < bmax[2] - 1e-3          # ignore the free top of the pour opening
     pts, nrm = pts[keep], nrm[keep]
     dirs = sphere_dirs(n_half_dirs)
     log(f"  visibility: {len(pts)} samples x {len(dirs)} directions")
@@ -457,87 +474,137 @@ def solve(mesh_an: trimesh.Trimesh, bmin, bmax, k_max=6, samples=5000,
         log(f"  {100*never.mean():.2f}% of the surface can't be released in ANY direction "
             "(enclosed pockets) - no rigid mold can free it")
     tol_pts = int(tol * len(pts))
-    table, results = [], {}
+    table = []
 
-    if symmetry is not None:
-        res = symmetric_cells(pts, V, dirs, symmetry, k_max=k_max, log=log)
+    def finish(cells):
+        if symmetry is not None:
+            ns_, os__ = symmetry
+            Mref = np.eye(3) - 2 * np.outer(ns_, ns_)
+            cents = [pts[cells.labels == k].mean(0) if (cells.labels == k).any() else np.zeros(3)
+                     for k in range(cells.K)]
+            cells.mirror = {}
+            for k in range(cells.K):
+                mc = Mref @ cents[k] + 2 * os__ * ns_
+                q = int(np.argmin([np.linalg.norm(mc - c) for c in cents]))
+                if q != k and np.linalg.norm(mc - cents[q]) < 0.2 * np.linalg.norm(bmax - bmin):
+                    cells.mirror[k] = q
+            cells.mirror_dir = np.argmax(dirs @ (dirs @ Mref).T, axis=1)
+        cells.samples = (pts, nrm, V, H, dirs)
+        return cells
+
+    def sym_search(obvious):
+        tier = "obvious" if obvious else "tilted"
+        res = symmetric_cells(pts, V, dirs, symmetry, k_max=k_max, log=log, obvious=obvious)
         best = None
         for viol, k, kind, splits, paths, jd in res[:12]:
             cells = cells_from_layout(splits, paths, jd, dirs)
             cells.labels = cells.assign(pts)
+            cells.layout = kind
             release_cones(cells, pts, nrm, H, V, dirs, bmin, bmax, tol_pts)
             ifs = interfaces(cells, bmin, bmax)
             order = demold_order(cells, dirs, ifs)
             rank = (round(cells.violation, 3) + (0 if order else 1), cells.K)
-            table.append(dict(layout=kind, pieces=cells.K, locked_pct=round(100 * cells.violation, 2),
-                              demold_order=order is not None))
+            table.append(dict(tier=tier, layout=kind, pieces=cells.K,
+                              locked_pct=round(100 * cells.violation, 2), demold_order=order is not None))
             if best is None or rank < best[0]:
-                best = (rank, cells, order, ifs, kind)
-        _, cells, order, ifs, kind = best
-        log(f"  chosen symmetric layout {kind}: {cells.K} pieces, locked {100*cells.violation:.2f}%")
-        cells.layout = kind
-        # mirror partner of each piece (for mirrored pull directions)
-        ns_, os__ = symmetry
-        Mref = np.eye(3) - 2 * np.outer(ns_, ns_)
-        cents = [pts[cells.labels == k].mean(0) if (cells.labels == k).any() else np.zeros(3)
-                 for k in range(cells.K)]
-        cells.mirror = {}
-        for k in range(cells.K):
-            mc = Mref @ cents[k] + 2 * os__ * ns_
-            q = int(np.argmin([np.linalg.norm(mc - c) for c in cents]))
-            if q != k and np.linalg.norm(mc - cents[q]) < 0.2 * np.linalg.norm(bmax - bmin):
-                cells.mirror[k] = q
-        cells.mirror_dir = np.argmax(dirs @ (dirs @ Mref).T, axis=1)
-        cells.samples = (pts, nrm, V, H, dirs)
-        return cells, order, ifs, table
+                best = (rank, cells, order, ifs)
+        _, cells, order, ifs = best
+        return cells, order, ifs
 
     covers = {}
-    for kc in range(2, k_max + 1):
-        sets = beam_cover(V, kc, keep=3)
-        covers[kc] = sets
-        if sets[0][0] * len(pts) <= tol_pts:
-            break
-    kc_min = max(covers)
-    log(f"  direction cover: {kc_min} directions free {100*(1-covers[kc_min][0][0]):.2f}% of the surface")
-    cover_sets = [S for _, S in covers[kc_min]] + [S for _, S in covers.get(kc_min + 1, [])]
 
-    def run(k):
-        best_k = None
-        for S in cover_sets[:2]:
-            cells = bsp_cells(pts, V, dirs, S=S, k_max=k, tol_pts=tol_pts)
-            if cells.K < 2:
-                continue
-            release_cones(cells, pts, nrm, H, V, dirs, bmin, bmax, tol_pts)
-            ifs = interfaces(cells, bmin, bmax)
-            order = demold_order(cells, dirs, ifs)
-            ok = cells.violation <= tol and order is not None
-            rank = (not ok, round(cells.violation, 3), cells.K)
-            if best_k is None or rank < best_k[0]:
-                best_k = (rank, cells, order, ifs)
-        if best_k is None:
+    def cover_sets():
+        if not covers:
+            for kc in range(2, k_max + 1):
+                sets = beam_cover(V, kc, keep=3)
+                covers[kc] = sets
+                if sets[0][0] * len(pts) <= tol_pts:
+                    break
+            kc = max(covers)
+            log(f"  direction cover: {kc} directions free {100*(1-covers[kc][0][0]):.2f}% of the surface")
+        kc = max(covers)
+        return [S for _, S in covers[kc]] + [S for _, S in covers.get(kc + 1, [])]
+
+    def free_search(obvious):
+        tier = "obvious" if obvious else "tilted"
+        results = {}
+
+        def run(k):
+            best_k = None
+            for S in cover_sets()[:2]:
+                cells = bsp_cells(pts, V, dirs, S=S, k_max=k, tol_pts=tol_pts, obvious=obvious)
+                if cells.K < 2:
+                    continue
+                release_cones(cells, pts, nrm, H, V, dirs, bmin, bmax, tol_pts)
+                ifs = interfaces(cells, bmin, bmax)
+                order = demold_order(cells, dirs, ifs)
+                ok = cells.violation <= tol and order is not None
+                rank = (not ok, round(cells.violation, 3), cells.K)
+                if best_k is None or rank < best_k[0]:
+                    best_k = (rank, cells, order, ifs)
+            if best_k is None:
+                return None
+            rank, cells, order, ifs = best_k
+            table.append(dict(tier=tier, max_pieces=k, pieces=cells.K,
+                              locked_pct=round(100 * cells.violation, 2), demold_order=order is not None))
+            log(f"    up to {k} pieces: {cells.K} pieces, locked {100*cells.violation:.2f}%"
+                f"{'' if order else ', no collision-free removal order'}")
+            results[k] = best_k
+            return not rank[0]
+
+        if run(k_max):            # clean: look for the fewest pieces that still are
+            lo, hi = 2, results[k_max][1].K - 1
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                if run(mid):
+                    hi = min(mid, results[mid][1].K) - 1
+                else:
+                    lo = mid + 1
+        if not results:
             return None
-        rank, cells, order, ifs = best_k
-        table.append(dict(max_pieces=k, pieces=cells.K,
-                          locked_pct=round(100 * cells.violation, 2),
-                          demold_order=order is not None))
-        log(f"  up to {k} pieces: {cells.K} pieces, locked {100*cells.violation:.2f}%"
-            f"{'' if order else ', no collision-free removal order'}")
-        results[k] = best_k
-        return not rank[0]
+        _, cells, order, ifs = min(results.values(), key=lambda r: r[0])
+        return cells, order, ifs
 
-    # largest budget first; if that is clean, look for the fewest pieces that still are
-    ok_max = run(k_max)
-    if ok_max:
-        lo, hi = 2, results[k_max][1].K - 1
-        while lo <= hi:
-            mid = (lo + hi) // 2
-            if run(mid):
-                hi = min(mid, results[mid][1].K) - 1
-            else:
-                lo = mid + 1
-    best = min(results.values(), key=lambda r: r[0])
-    _, cells, order, ifs = best
-    cells.samples = (pts, nrm, V, H, dirs)
+    search = sym_search if symmetry is not None else free_search
+    kind = "symmetric" if symmetry is not None else "free-form"
+    clean = lambda r: r is not None and r[0].violation <= tol and r[1] is not None
+
+    first = None
+    if tilt != "on":
+        log(f"  tier 1 - obvious planes ({kind}: vertical through the wick axis, level cuts):")
+        first = search(True)
+        if first is not None:
+            log(f"    -> {first[0].K} pieces, locked {100*first[0].violation:.2f}%")
+            first[0].tier = "obvious"
+    if tilt == "off" or clean(first):
+        if clean(first):
+            log("  obvious planes release cleanly - no tilted search needed")
+        if first is None:
+            return None, None, None, table
+        finish(first[0])
+        return (*first[:3], table)
+    log(f"  tier 2 - tilted planes ({kind}):")
+    second = search(False)
+    if second is not None:
+        second[0].tier = "tilted"
+        log(f"    -> {second[0].K} pieces, locked {100*second[0].violation:.2f}%")
+    if first is None:
+        best = second
+    elif second is None:
+        best = first
+    else:
+        gain = first[0].violation - second[0].violation
+        need = max(tilt_gain[0], tilt_gain[1] * first[0].violation)
+        coll = lambda r: r[1] is None
+        if (gain >= need and not coll(second)) or (coll(first) and not coll(second)):
+            best = second
+            log(f"  using tilted planes: {100*gain:.2f} points less locked")
+        else:
+            best = first
+            log(f"  keeping obvious planes: tilted ones would free only {100*max(gain,0):.2f} "
+                f"points more (need {100*need:.2f})")
+    cells, order, ifs = best
+    finish(cells)
     return cells, order, ifs, table
 
 
@@ -585,7 +652,7 @@ def cells_from_layout(splits, paths, dirs_idx, dirs):
                  paths=paths)
 
 
-def symmetric_cells(pts, V, dirs, sym, k_max=4, n_ang=90, n_off=36, log=print):
+def symmetric_cells(pts, V, dirs, sym, k_max=4, n_ang=90, n_off=36, log=print, obvious=False):
     """Search mirror-symmetric layouts with <= k_max pieces on the visibility map.
 
     Layouts (S = mirror plane, P = plane symmetric about S, i.e. normal in S):
@@ -690,16 +757,41 @@ def symmetric_cells(pts, V, dirs, sym, k_max=4, n_ang=90, n_off=36, log=print):
     angs = np.linspace(0, np.pi, n_ang, endpoint=False)
     qs = np.linspace(0.05, 0.95, n_off)
 
-    def grid_sym():
-        n = symn(angs); pr = pts @ n.T
+    av = np.arctan2(1.0, 0.0)              # normal = e2: vertical plane through the wick axis
+    qz = np.linspace(0.03, 0.97, 60)
+
+    def grid_sym(mask=None):
+        sub = pts if mask is None else pts[mask]
+        if len(sub) < 10:
+            return np.array([av]), np.array([0.0])
+        if obvious:                          # vertical through the axis + level cuts only
+            lv = np.quantile(sub[:, 2], qz)
+            return np.r_[av, np.zeros(len(lv))], np.r_[0.0, lv]
+        n = symn(angs); pr = sub @ n.T
         offs = np.quantile(pr, qs, axis=0)
         a_all, o_all = np.tile(angs, len(qs)), offs.reshape(-1)
-        # tidy candidate: the vertical plane through the wick axis
-        av = np.arctan2(1.0, 0.0)          # normal = e2 (horizontal, in the mirror plane)
         return np.r_[a_all, av], np.r_[o_all, 0.0]
+
+    def okinds(kinds, params):
+        """Obvious tier: angles stay fixed; only level planes may slide up/down."""
+        if not obvious:
+            return kinds
+        out = list(kinds)
+        for i, k in enumerate(kinds):
+            if k == "a":
+                out[i] = "x"
+                if i + 1 < len(kinds) and kinds[i + 1] == "o" and abs(math.sin(float(params[i]))) > 0.5:
+                    out[i + 1] = "x"        # vertical plane through the axis: offset fixed
+            if k == "n":
+                out[i] = "x"
+                nn = np.asarray(params[i])
+                if i + 1 < len(kinds) and abs(nn[2]) < 0.5:
+                    out[i + 1] = "x"
+        return "".join(out)
 
     def refine(ev, params, kinds, iters=10):
         """Coordinate search; kinds per param: 'a' angle, 'o' offset, 'n' normal (3-vector)."""
+        kinds = okinds(kinds, params)
         params = [np.array(p, dtype=float) for p in params]
         step = {"a": np.radians(4), "o": span / 60, "n": 0.15}
         best_v, _ = ev(*[np.atleast_1d(p) if p.ndim == 0 else p[None, :] if k == "n" else np.atleast_1d(p)
@@ -708,6 +800,8 @@ def symmetric_cells(pts, V, dirs, sym, k_max=4, n_ang=90, n_off=36, log=print):
         for _ in range(iters):
             improved = False
             for i, k in enumerate(kinds):
+                if k == "x":
+                    continue
                 cands = []
                 if k == "n":
                     n = params[i]
@@ -757,9 +851,15 @@ def symmetric_cells(pts, V, dirs, sym, k_max=4, n_ang=90, n_off=36, log=print):
         v, mk = ev_D(ga, go)
         for c in np.argsort(v)[:3]:
             add(*refine(ev_D, [ga[c], go[c]], "ao"))
-        nQ = sphere_dirs(75)[:75]
-        offs = np.quantile(pts[left] @ nQ.T, qs, axis=0)
-        nQa = np.tile(nQ, (len(qs), 1)); oQa = offs.reshape(-1)
+        if obvious:   # Q: vertical through the axis (any angle) or level
+            t = np.radians(np.arange(0, 180, 2.5))
+            lv = np.quantile(pts[left][:, 2], qz)
+            nQa = np.vstack([np.c_[np.cos(t), np.sin(t), np.zeros_like(t)], np.tile([0, 0, 1.0], (len(lv), 1))])
+            oQa = np.r_[np.zeros(len(t)), lv]
+        else:
+            nQ = sphere_dirs(75)[:75]
+            offs = np.quantile(pts[left] @ nQ.T, qs, axis=0)
+            nQa = np.tile(nQ, (len(qs), 1)); oQa = offs.reshape(-1)
         v, mk = ev_C(nQa, oQa)
         for c in np.argsort(v)[:3]:
             add(*refine(ev_C, [nQa[c], oQa[c]], "no"))
@@ -768,9 +868,7 @@ def symmetric_cells(pts, V, dirs, sym, k_max=4, n_ang=90, n_off=36, log=print):
             n1, o1 = lay[1][0]
             a1 = math.atan2(float(n1 @ e2), float(n1 @ e1)); o1 = float(o1)
             rest = ~((pts @ n1) > o1)
-            n = symn(angs); pr = (pts[rest] @ n.T)
-            offs = np.quantile(pr, qs, axis=0)
-            a2s, o2s = np.tile(angs, len(qs)), offs.reshape(-1)
+            a2s, o2s = grid_sym(rest)
             v, mk = ev_F(np.full(len(a2s), a1), np.full(len(a2s), o1), a2s, o2s)
             for c in np.argsort(v)[:2]:
                 add(*refine(ev_F, [a1, o1, a2s[c], o2s[c]], "aoao"))
@@ -781,9 +879,7 @@ def symmetric_cells(pts, V, dirs, sym, k_max=4, n_ang=90, n_off=36, log=print):
             n1 = n1 * side; o1 = o1 * side                      # undo the side flip
             a1 = math.atan2(float(n1 @ e2), float(n1 @ e1)); o1 = float(o1)
             sideA = (pts @ n1 > o1) if side > 0 else ~(pts @ n1 > o1)
-            n = symn(angs); pr = pts[sideA] @ n.T
-            offs = np.quantile(pr, qs, axis=0)
-            a2s, o2s = np.tile(angs, len(qs)), offs.reshape(-1)
+            a2s, o2s = grid_sym(sideA)
             evg = lambda A1, O1, A2, O2, sd=side: ev_G(A1, O1, A2, O2, sd)
             v, mk = evg(np.full(len(a2s), a1), np.full(len(a2s), o1), a2s, o2s)
             for c in np.argsort(v)[:2]:
@@ -793,5 +889,5 @@ def symmetric_cells(pts, V, dirs, sym, k_max=4, n_ang=90, n_off=36, log=print):
     for kind in "ABDCFG":
         rs = [r for r in results if r[2] == kind]
         if rs:
-            log(f"  symmetric layout {kind} ({rs[0][1]} pieces): best locked {100*rs[0][0]/N:.2f}%")
+            log(f"    layout {kind} ({rs[0][1]} pieces): best locked {100*rs[0][0]/N:.2f}%")
     return results
