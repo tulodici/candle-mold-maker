@@ -1,4 +1,4 @@
-# STL → 3D-printable candle mold (2, 3 or 4 pieces)
+# STL → 3D-printable candle mold (multi-piece, parting planes found from the geometry)
 
 `candle_mold.py` takes a candle model and builds a rigid, printable multi-part mold. It picks the piece count from the geometry, adds registration keys, a pour opening, a wick channel and strap grooves, and exports print-ready STLs that need no supports inside the cavity.
 
@@ -69,6 +69,21 @@ Undercut area by piece count:
 7. **Strap grooves.** Two shallow channels around the outside hold rubber bands or zip ties.
 8. **Print orientation.** Each piece is rotated so its pull direction points down into the bed. A piece with no undercut along its pull direction then has a cavity with **no overhangs**, so it prints without supports and the cavity comes out as clean top surfaces.
 
+### When no radial split works: the planes method
+
+Some models can't be molded with vertical cuts around the wick, for example a face recessed under an overhanging brim, or ears set at an angle. Then the tool works out the parting planes from the geometry itself (`parting.py`). Each step feeds the next:
+
+1. **Visibility map.** It samples ~6,000 surface points and checks ~400 pull directions over the whole sphere. For each point and direction it asks: could a mold surface touching this point slide off in that direction without catching? (The surface must not face away from the direction, and a ray along it must not hit the wax again.)
+2. **Direction cover.** It finds the smallest set of pull directions that frees every point. This is the lower bound on how many differently moving pieces the mold needs.
+3. **Plane tree.** It cuts the block into two with a plane, then cuts each side again where needed, like a mold maker would. Each cut is chosen from thousands of candidates, including planes through the wick axis, and then fine-tuned (tilt and offset). A cut is scored first by how many of the cover directions each side still needs, then by the surface left locked. A side becomes a piece as soon as one direction frees all of it.
+4. **Release cones and sweep test.** For every piece it records all directions that free it. A direction counts only if the piece's own surface releases, *and* the piece's material doesn't sweep through wax that belongs to other pieces.
+5. **Removal order.** Pieces come off one at a time. A piece may only move away from the plane that separates it from each piece still in place. Registration keys go only on faces where they don't block that order.
+6. **Demold simulation.** On the actual pieces, it slides each one 0.5 mm along its pull direction, in order, and measures the overlap with the wax and with the remaining pieces (mm³). It tries the best few directions per piece and keeps the cleanest. The result is reported per piece.
+
+Outputs gain `parting_planes.png`, which shows the model coloured by piece, with the parting faces and pull arrows. They also gain `parting_planes.json`, with every plane and half-space plus each piece's pull direction, in case you want to rebuild the split in CAD. Each piece is exported for printing lying on a flat face inside its release cone where possible, so its cavity faces up.
+
+`--method auto` (the default) uses the radial split when one is clean, and the planes method otherwise. You can force either with `--method radial` or `--method planes`. `--max-pieces` caps the plane search (default 8). The plane search takes about 1–3 minutes.
+
 ## 4. Print settings
 
 | Setting | Recommendation |
@@ -120,7 +135,9 @@ A small locked fraction (≲ 0.5%) is usually fine. Paraffin and soy shrink 5–
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--pieces` | auto | `auto`, `2`, `3`, `4` |
+| `--method` | auto | `auto` (radial if clean, else planes), `radial`, `planes` |
+| `--pieces` | auto | Radial method: `auto` or `2`–`6` |
+| `--max-pieces` | 8 | Planes method: upper limit on pieces |
 | `--orient` | base-up | `base-up` flips a standing candle; `as-is` uses the STL orientation (pour face must be +Z) |
 | `--wall` | 6 | Min. wall around the cavity, mm |
 | `--floor` | 5 | Floor thickness under the tip, mm |
@@ -137,7 +154,8 @@ A small locked fraction (≲ 0.5%) is usually fine. Paraffin and soy shrink 5–
 
 ## 9. Limits
 
-- Splits are **radial**: vertical parting planes through the wick axis, which is how nearly all multi-part candle molds work. Horizontal splits and core pieces aren't generated.
+- The radial method only makes vertical planes through the wick axis. The planes method makes arbitrary flat planes, but never curved parting surfaces or loose cores. A parting line that has to follow a curved edge exactly (for instance a hood rim) can leave a few mm² of tight contact. The demold simulation reports this per piece.
+- The planes method favours a clean release over a low piece count. Complex characters can end up with 6–8 pieces.
 - The undercut test is a sampling estimate. A tiny locked feature can slip between samples, so raise `--samples` for very detailed models.
 - Air traps: wax fills from the top and air escapes the same way. Downward-facing pockets (relative to the mold orientation) can trap a bubble. Tap the mold while pouring, or drill a 1 mm vent at the pocket.
 
@@ -178,7 +196,8 @@ A job fails only if a model can't be processed at all, for example a non-waterti
 | `pillar_dome.stl`: tapered pillar, domed top, decorative ring groove | 2 pieces, 0% undercut |
 | `holes_3.stl`: 3 radial blind holes at 120° | 3 pieces (2 → 4.0%, 4 → 3.1%) |
 | `holes_4.stl`: 4 radial blind holes at 90° | 4 pieces (2 → 4.7%, 3 → 5.1%) |
-| `holes_6.stl`: 6 radial holes at 60° | No rigid split; warns, suggests TPU or silicone |
+| `holes_6.stl`: 6 radial holes at 60° | 6 pieces (radial) |
+| `hooded_head.stl`: recessed face under a tilted brim | No radial split works → planes method, 7 pieces, no piece collisions, ≤ 2 mm³ wax contact in the demold simulation |
 | `twisted_flutes.stl`: 8 flutes, 45° twist, 156k tris | 4 pieces, 0.17%; runs in ~4 s |
 
 On every rigid case the pieces are watertight, overlap by 0 mm³, and print with no overhangs inside the cavity.

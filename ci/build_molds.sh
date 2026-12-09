@@ -27,7 +27,7 @@ fi
 
 echo "Building molds for:"; sed 's/^/  /' "$LIST"
 SUMMARY="$OUT/SUMMARY.md"
-printf '| Model | Pieces | Undercut %% (2/3/4) | Wax g | Filament cm³ | Status |\n|---|---|---|---|---|---|\n' > "$SUMMARY"
+printf '| Model | Method | Pieces | Locked %% | Worst demold overlap mm³ | Wax g | Filament cm³ | Status |\n|---|---|---|---|---|---|---|---|\n' > "$SUMMARY"
 fail=0
 
 while IFS= read -r stl; do
@@ -42,12 +42,16 @@ while IFS= read -r stl; do
     python - "$dest/report.json" "$name" >> "$SUMMARY" <<'PY'
 import json, sys
 r = json.load(open(sys.argv[1])); u = r["undercut_by_pieces"]
-uc = " / ".join(f'{u[k]["undercut_area_pct"]:.1f}' for k in ("2", "3", "4"))
+locked = u.get(str(r["chosen_pieces"]), {}).get("undercut_area_pct", "?")
+det = r.get("pieces_detail") or []
+worst = (f'{max(d["wax_overlap_mm3_at_0_5mm"] + d["piece_overlap_mm3_at_0_5mm"] for d in det):.1f}'
+         if det else "–")
 status = "⚠ " + "; ".join(w.split(". ")[0] for w in r["warnings"]) if r["warnings"] else "ok"
-print(f'| {sys.argv[2]} | {r["chosen_pieces"]} | {uc} | {r["wax_grams_estimate"]} | {r["mold_volume_cm3"]} | {status} |')
+print(f'| {sys.argv[2]} | {r.get("method", "")} | {r["chosen_pieces"]} | {locked} | {worst} | '
+      f'{r["wax_grams_estimate"]} | {r["mold_volume_cm3"]} | {status} |')
 PY
   else
-    echo "| $name | – | – | – | – | ✗ failed, see $name.log |" >> "$SUMMARY"
+    echo "| $name | – | – | – | – | – | – | ✗ failed, see $name.log |" >> "$SUMMARY"
     fail=1
   fi
 done < "$LIST"

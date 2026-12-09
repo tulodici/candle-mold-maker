@@ -1,6 +1,13 @@
 #!/usr/bin/env python3
 """
-candle_mold.py - turn a candle STL into a 3D-printable 2, 3 or 4-piece mold.
+candle_mold.py - turn a candle STL into a 3D-printable multi-piece mold.
+
+Two ways to split the mold:
+  radial  vertical planes through the wick axis (2-6 equal wedges): used when
+          one of those releases the candle cleanly (simple shapes)
+  planes  general parting planes found from the geometry (parting.py):
+          visibility map -> direction cover -> plane tree -> removal order,
+          checked by a demold simulation (characters, overhangs)
 
 Pipeline
   1. Load + repair the STL, check it is watertight.
@@ -19,7 +26,8 @@ Pipeline
 
 Usage
   python candle_mold.py model.stl -o out_dir            # auto 2/3/4 pieces
-  python candle_mold.py model.stl -o out_dir --pieces 3 # force piece count
+  python candle_mold.py model.stl -o out_dir --pieces 3 # force radial piece count
+  python candle_mold.py model.stl -o out_dir --method planes --max-pieces 6
   python candle_mold.py --help
 """
 from __future__ import annotations
@@ -37,6 +45,7 @@ import manifold3d as mf
 from shapely.geometry import Polygon, LineString, Point, box as sbox
 from shapely.ops import unary_union
 
+RADIAL_COUNTS = (2, 3, 4, 5, 6)
 KEY_MARGIN = 2.0   # min material around a registration key (mm)
 WAX_DENSITY = 0.90  # g/cm^3, paraffin / soy are ~0.86-0.92
 
@@ -112,7 +121,9 @@ def unit(a_deg: float) -> np.ndarray:
 # --------------------------------------------------------------------------- #
 @dataclass
 class Settings:
-    pieces: str = "auto"          # auto | 2 | 3 | 4
+    method: str = "auto"          # auto | radial | planes
+    pieces: str = "auto"          # auto | 2..6   (radial method)
+    max_pieces: int = 8           # upper limit for the planes method
     orient: str = "base-up"       # base-up | as-is
     wall: float = 6.0             # min wall around the cavity (mm)
     floor: float = 5.0            # mold floor under the candle tip (mm)
@@ -145,6 +156,9 @@ class Report:
     mold_dims_mm: list = field(default_factory=list)
     mold_volume_cm3: float = 0.0
     warnings: list = field(default_factory=list)
+    method: str = ""
+    pieces_detail: list = field(default_factory=list)
+    plane_search: list = field(default_factory=list)
     files: list = field(default_factory=list)
 
 
@@ -222,7 +236,7 @@ def undercut_analysis(tm: trimesh.Trimesh, s: Settings, rep: Report):
         blocked[k] = b
 
     results = {}
-    for n in (2, 3, 4):
+    for n in RADIAL_COUNTS:
         sector = 360.0 / n
         best = None
         for phi in np.arange(0, sector, step):
@@ -248,10 +262,10 @@ def undercut_analysis(tm: trimesh.Trimesh, s: Settings, rep: Report):
 def choose_pieces(results, s: Settings, rep: Report) -> int:
     if s.pieces != "auto":
         return int(s.pieces)
-    for n in (2, 3, 4):
+    for n in RADIAL_COUNTS:
         if results[n]["undercut_fraction"] <= s.undercut_tol:
             return n
-    best = min((2, 3, 4), key=lambda n: (results[n]["undercut_fraction"], n))
+    best = min(RADIAL_COUNTS, key=lambda n: (results[n]["undercut_fraction"], n))
     rep.warnings.append(
         f"No rigid split is undercut-free (best: {best} pieces, "
         f"{100*results[best]['undercut_fraction']:.1f}% of surface locked). Options: "
@@ -266,10 +280,10 @@ def choose_pieces(results, s: Settings, rep: Report) -> int:
 def shell_polygon(tm: trimesh.Trimesh, n: int, phi: float, s: Settings):
     """Convex outline: half-planes facing each pull direction (and, for n=3,
     the parting directions too -> hexagon), offset by the wall thickness."""
-    if n == 3:
-        normals = [phi + 60 * i for i in range(6)]
-    else:  # 2 and 4 -> rectangle aligned with the pull directions
+    if n in (2, 4):  # rectangle aligned with the pull directions
         normals = [phi + 90 * i for i in range(4)]
+    else:            # 2n-gon: faces facing each pull direction and each parting plane
+        normals = [phi + 180 / n * i for i in range(2 * n)]
     sector = 360 / n
     bounds_dirs = [(phi + sector * (j + 0.5)) % 360 for j in range(n)]
     # faces the parting planes run into get a flange wide enough for the keys
@@ -313,7 +327,7 @@ def build_cavity(tm, M_model, H, s: Settings, rep: Report) -> mf.Manifold:
     # wick channel along the axis, from below the floor into the model
     o = np.array([[0.0, 0.0, -1.0]])
     locs, _, _ = tm.ray.intersects_location(o, np.array([[0, 0, 1.0]]))
-    if len(locs):
+    if len(locs) and s.wick_d > 0:
         z_hit = float(locs[:, 2].min())
         ch = mf.Manifold.cylinder(z_hit + 2, s.wick_d / 2, s.wick_d / 2, 24).translate([0, 0, -1])
         cavity = cavity + ch
@@ -454,7 +468,15 @@ def _decimate(m: trimesh.Trimesh, max_faces: int) -> trimesh.Trimesh:
     if len(m.faces) <= max_faces:
         return m
     try:  # needs the optional fast_simplification package
-        return m.simplify_quadric_decimation(face_count=max_faces)
+        # reduce in steps of at most 8x: one big jump (>~97%) collapses the shape
+        out = m
+        while len(out.faces) > max_faces * 1.05:
+            target = max(max_faces, len(out.faces) // 8)
+            nxt = out.simplify_quadric_decimation(face_count=target)
+            if len(nxt.faces) >= len(out.faces):
+                break
+            out = nxt
+        return out
     except Exception:
         idx = np.random.default_rng(0).choice(len(m.faces), max_faces, replace=False)
         return trimesh.Trimesh(m.vertices, m.faces[idx], process=False)
@@ -482,11 +504,20 @@ def _equal_axes(ax, meshes, pad):
 def make_mold(stl: Path, out: Path, s: Settings) -> Report:
     out.mkdir(parents=True, exist_ok=True)
     rep = Report(input=str(stl))
-
     tm = load_model(stl, s, rep)
     M_model = to_manifold(tm)
-
     results = undercut_analysis(tm, s, rep)
+    radial_ok = any(results[n]["undercut_fraction"] <= s.undercut_tol for n in RADIAL_COUNTS)
+    if s.method == "radial" or (s.method == "auto" and (radial_ok or s.pieces != "auto")):
+        rep.method = "radial"
+        return make_mold_radial(tm, M_model, results, out, s, rep)
+    rep.method = "planes"
+    if s.method == "auto":
+        print("No radial split is undercut-free -> searching general parting planes")
+    return make_mold_planes(tm, M_model, out, s, rep)
+
+
+def make_mold_radial(tm, M_model, results, out: Path, s: Settings, rep: Report) -> Report:
     n = choose_pieces(results, s, rep)
     phi = results[n]["angle"]
     rep.chosen_pieces, rep.split_angle_deg = n, phi
@@ -556,6 +587,367 @@ def make_mold(stl: Path, out: Path, s: Settings) -> Report:
     return rep
 
 
+# --------------------------------------------------------------------------- #
+# planes method: general parting planes found by parting.py
+# --------------------------------------------------------------------------- #
+def _trim_cell(m: mf.Manifold, G, C) -> mf.Manifold:
+    for g, c in zip(G, C):
+        ng = float(np.linalg.norm(g))
+        m = m.trim_by_plane(list(g / ng), float(-c / ng))
+    return m
+
+
+def _clean_bodies(m: mf.Manifold, min_abs=50.0, min_rel=0.005):
+    """Drop numerical slivers; return (manifold, number of real bodies)."""
+    parts = m.decompose()
+    if len(parts) <= 1:
+        return m, len(parts)
+    vols = [p.volume() for p in parts]
+    keep = [p for p, v in zip(parts, vols) if v >= max(min_abs, min_rel * max(vols))]
+    out = keep[0]
+    for p in keep[1:]:
+        out = out + p
+    return out, len(keep)
+
+
+def _pour_only_cavity(model_m, tm, H, s, rep):
+    """Wax volume: model + pour opening (no wick channel)."""
+    keep = s.wick_d
+    s.wick_d = 0.0
+    try:
+        cav = build_cavity(tm, model_m, H, s, rep)
+    finally:
+        s.wick_d = keep
+    return cav
+
+
+def print_orientation_vec(piece: trimesh.Trimesh, down: np.ndarray) -> trimesh.Trimesh:
+    p = piece.copy()
+    T = trimesh.geometry.align_vectors(down, [0, 0, -1])
+    p.apply_transform(T)
+    p.apply_translation([-p.bounds[0, 0] - p.extents[0] / 2,
+                         -p.bounds[0, 1] - p.extents[1] / 2, -p.bounds[0, 2]])
+    return p
+
+
+def _bed_direction(t: trimesh.Trimesh, k, cells, dirs, d_pull):
+    """Pick the print 'down' direction: a flat face of the piece whose normal lies
+    in the piece's release cone (cavity then faces up, no supports); else the
+    pull direction itself."""
+    v = cells.viol_by_cell[k]
+    R = set(np.where(v <= v.min() + 3)[0].tolist())   # cavity at most ~3 samples rough
+    nrm = t.face_normals; area = t.area_faces
+    key = np.round(nrm, 2)
+    uniq, inv = np.unique(key, axis=0, return_inverse=True)
+    areas = np.bincount(inv.ravel(), weights=area)
+    best = (0.0, d_pull)
+    for u_i in np.argsort(-areas)[:12]:
+        m = uniq[u_i] / (np.linalg.norm(uniq[u_i]) + 1e-12)
+        j = int(np.argmax(dirs @ m))
+        if j in R and dirs[j] @ m > 0.99 and areas[u_i] > best[0]:
+            best = (float(areas[u_i]), m)
+    return best[1], best[0] > 0
+
+
+def _key_sites(pts_face, nrm_ab, cells, a, b, cav_tree, bmin, bmax, s, margin):
+    """Up to 2 key centres on the a|b face, away from cavity, edges and block faces."""
+    r = s.key_d / 2 + s.clearance
+    need = r + margin
+    P = pts_face
+    d_cav, _ = cav_tree.query(P)
+    ok = d_cav >= need + s.key_h * 0.2
+    ok &= np.all((P - bmin >= need + s.groove_depth) & (bmax - P >= need + s.groove_depth), 1)
+    if not ok.any():
+        return []
+    # whole key footprint must stay on this face: ring test on both sides
+    t1 = np.cross(nrm_ab, [0, 0, 1.0] if abs(nrm_ab[2]) < 0.9 else [1.0, 0, 0])
+    t1 /= np.linalg.norm(t1); t2 = np.cross(nrm_ab, t1)
+    ring = [need * (math.cos(a_) * t1 + math.sin(a_) * t2) for a_ in np.linspace(0, 2 * np.pi, 9)[:-1]]
+    P = P[ok]
+    good = np.ones(len(P), bool)
+    for v in ring:
+        good &= cells.assign(P + v - 0.05 * nrm_ab) == a
+        good &= cells.assign(P + v + 0.05 * nrm_ab) == b
+    P = P[good]
+    if len(P) == 0:
+        return []
+    if len(P) == 1:
+        return [P[0]]
+    D = np.linalg.norm(P[:, None] - P[None], axis=2)
+    i, j = np.unravel_index(np.argmax(D), D.shape)
+    return [P[i], P[j]] if D[i, j] > 2 * need else [P[i]]
+
+
+def make_mold_planes(tm, M_model, out: Path, s: Settings, rep: Report) -> Report:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import parting
+    from scipy.spatial import cKDTree
+
+    H = float(tm.bounds[1, 2]) + s.reservoir
+    pad = s.wall + s.groove_depth
+    bmin = np.r_[tm.bounds[0, :2] - pad, 0.0]
+    bmax = np.r_[tm.bounds[1, :2] + pad, H]
+
+    # analysis on a lighter copy of the wax shape (model + pour opening)
+    an = tm if len(tm.faces) <= 120000 else _decimate(tm, 120000)
+    wax_an = _pour_only_cavity(to_manifold(an), an, H, s, Report())
+    wax_an_t = to_trimesh(wax_an)
+    print(f"Plane search on {len(an.faces)} triangles (up to {s.max_pieces} pieces):")
+    cells, order, ifaces, table = parting.solve(
+        wax_an_t, bmin, bmax, k_max=s.max_pieces, samples=s.samples,
+        tol=s.undercut_tol, seed=s.seed, log=print)
+    pts, nrm, V, Hm, dirs = cells.samples
+    rep.plane_search = table
+    rep.chosen_pieces = cells.K
+    rep.undercut_by_pieces = {str(t["pieces"]): {"undercut_area_pct": t["locked_pct"]} for t in table}
+    if order is None:
+        rep.warnings.append("No collision-free removal order found for the parting planes; "
+                            "pieces are exported but may bind against each other.")
+        order = [(k, int(np.argmin(cells.viol_by_cell[k]))) for k in range(cells.K)]
+    if cells.violation > s.undercut_tol:
+        rep.warnings.append(
+            f"Best planar split still locks {100*cells.violation:.1f}% of the surface "
+            f"with {cells.K} pieces (see pieces_detail / demold check). Print in TPU, "
+            "allow more pieces (--max-pieces) or simplify the model there.")
+
+    # --- full-resolution mold body --------------------------------------------
+    block = mf.Manifold.cube(list(bmax - bmin)).translate(list(bmin))
+    cavity = build_cavity(tm, M_model, H, s, rep)
+    mold = block - cavity
+    shell = sbox(bmin[0], bmin[1], bmax[0], bmax[1])
+    g = strap_grooves(shell, H, s)
+    if g is not None:
+        mold = mold - g
+    pieces = [_clean_bodies(_trim_cell(mold, cells.G[k], cells.C[k]))[0] for k in range(cells.K)]
+
+    # --- removal order + pull directions, checked by demold simulation -----------
+    # (on the analysis geometry: slide each piece 0.5 mm, measure overlap)
+    mold_an = block - wax_an
+    pieces_an = [_clean_bodies(_trim_cell(mold_an, cells.G[k], cells.C[k]))[0] for k in range(cells.K)]
+    plan_rank = {k: i for i, (k, _) in enumerate(order)}
+    planned_dir = dict(order)
+    remaining = set(range(cells.K))
+    plan, detail = [], []
+    STEP, CLEAN = 0.5, 1.0
+
+    def cand_dirs(k):
+        R = list(cells.release[k]) or [int(np.argmin(cells.viol_by_cell[k]))]
+        c = dirs[R].sum(0); c /= np.linalg.norm(c) + 1e-12
+        R.sort(key=lambda j: -(dirs[j] @ c))          # most central first
+        sep_ok = [j for j in R if all(dirs[j] @ parting.separating_normal(cells, k, q) <= 0.02
+                                      for q in remaining if q != k)]
+        out = ([planned_dir[k]] if planned_dir[k] in sep_ok else []) + sep_ok[:4]
+        if not out:                       # nothing collision-free: still try the best few
+            out = R[:3]
+        return list(dict.fromkeys(out))
+
+    def overlap(k, j):
+        moved = pieces_an[k].translate(list(dirs[j] * STEP))
+        w = (moved ^ wax_an).volume()
+        pc = sum((moved ^ pieces_an[q]).volume() for q in remaining if q != k)
+        return w, pc
+
+    while remaining:
+        best = None
+        for k in sorted(remaining, key=lambda k: plan_rank[k]):
+            for j in cand_dirs(k):
+                w, pc = overlap(k, j)
+                sc = (w + pc, plan_rank[k])
+                if best is None or sc < best[0]:
+                    best = (sc, k, j, w, pc)
+                if w + pc <= CLEAN:
+                    break
+            if best and best[0][0] <= CLEAN:
+                break
+        _, k, j, w, pc = best
+        remaining.discard(k)
+        plan.append((k, j))
+        detail.append(dict(step=len(plan), cell=int(k),
+                           pull_dir=[round(float(v), 3) for v in dirs[j]],
+                           locked_area_pct=round(100 * float(cells.viol_by_cell[k].min()) / len(pts), 2),
+                           wax_overlap_mm3_at_0_5mm=round(w, 2),
+                           piece_overlap_mm3_at_0_5mm=round(pc, 2),
+                           releases_cleanly=bool(w + pc <= CLEAN)))
+    order = plan
+    stuck = [d_["step"] for d_ in detail if not d_["releases_cleanly"]]
+    if stuck:
+        rep.warnings.append("Demold simulation: piece(s) " + ", ".join(map(str, stuck)) +
+                            f" still rub/lock (> {CLEAN} mm3 overlap after 0.5 mm of pull). "
+                            "Small values usually free with mold release and wax shrinkage; "
+                            "large ones need TPU or a model edit.")
+
+    # --- registration keys, only where the removal order allows ----------------
+    pos = {k: i for i, (k, _) in enumerate(order)}
+    pull = {k: dirs[j] for k, j in order}
+    cav_samples = trimesh.sample.sample_surface(wax_an_t, 60000, seed=1)[0]
+    cav_tree = cKDTree(cav_samples)
+    cos_key = math.cos(math.radians(parting.KEY_RELEASE_DEG))
+    r0 = s.key_d / 2
+    r1 = max(0.6, r0 - s.key_h)            # 45 deg flanks
+    keys, skipped = 0, 0
+    done = set()
+    for (a, b) in ifaces:
+        if (b, a) in done:
+            continue
+        done.add((a, b))
+        p_, q_ = (a, b) if pos[a] < pos[b] else (b, a)      # p_ comes off first
+        n_qp = parting.separating_normal(cells, q_, p_)     # from q into p
+        if pull[p_] @ n_qp < cos_key:
+            skipped += 1
+            continue
+        sites = _key_sites(ifaces[(q_, p_)][0], n_qp, cells, q_, p_, cav_tree, bmin, bmax, s,
+                           KEY_MARGIN)
+        for c in sites:
+            male = frustum_along(c, n_qp, s.key_h, r0, r1, back=0.5)
+            female = frustum_along(c, n_qp, s.key_h + s.clearance, r0 + s.clearance,
+                                   r1 + s.clearance, back=0.5)
+            pieces[q_] = pieces[q_] + male
+            pieces[p_] = pieces[p_] - female
+            keys += 1
+    rep.keys_placed = keys
+    if skipped:
+        rep.warnings.append(f"{skipped} parting face(s) have no registration keys because a "
+                            "key would block the removal order there - align those by hand "
+                            "and rely on the straps.")
+
+    # --- export ------------------------------------------------------------------
+    tms, downs = [], []
+    for i, (k, j) in enumerate(order, 1):          # number pieces in removal order
+        pc, nb = _clean_bodies(pieces[k])
+        if nb > 1:
+            rep.warnings.append(f"Piece {i} is {nb} separate bodies (a parting plane cuts "
+                                "fully across a feature) - print them all; they share one pull direction.")
+        t = to_trimesh(pc)
+        down, flat = _bed_direction(t, k, cells, dirs, dirs[j])
+        detail[i - 1]["piece"] = i
+        detail[i - 1]["print_flat_on_bed"] = bool(flat)
+        tms.append(t); downs.append(dirs[j])
+        f1, f2 = out / f"piece_{i}_assembled.stl", out / f"piece_{i}_print.stl"
+        t.export(f1)
+        print_orientation_vec(t, down).export(f2)
+        rep.files += [f1.name, f2.name]
+    rep.pieces_detail = detail
+
+    bar = wick_bar(shell, s)
+    bar.export(out / "wick_centering_bar.stl")
+    tm.export(out / "model_in_mold_orientation.stl")
+    rep.files += ["wick_centering_bar.stl", "model_in_mold_orientation.stl"]
+    rep.mold_dims_mm = [round(float(v), 1) for v in (bmax - bmin)]
+    rep.mold_volume_cm3 = round(sum(p.volume() for p in pieces) / 1000, 1)
+    lk = np.zeros(len(pts), bool)
+    for k in range(cells.K):
+        lk |= (cells.labels == k) & ~V[:, int(np.argmin(cells.viol_by_cell[k]))]
+    render_preview_vec(tms, downs, tm, out / "preview.png", pts[lk])
+    render_planes(tm, cells, ifaces, order, dirs, bmin, bmax, out / "parting_planes.png")
+    planes = {"note": "mold coordinates (model flipped base-up, wick axis at x=y=0, mm). "
+                      "Piece i = all points with g.x + c >= 0 for every half-space listed.",
+              "split_planes": [{"normal": [round(float(v), 5) for v in n], "offset": round(float(o), 4)}
+                               for n, o in cells.splits],
+              "pieces": [{"piece": i + 1,
+                          "pull_direction": [round(float(v), 4) for v in dirs[j]],
+                          "half_spaces": [{"g": [round(float(v), 5) for v in g], "c": round(float(c), 4)}
+                                          for g, c in zip(cells.G[k], cells.C[k])]}
+                         for i, (k, j) in enumerate(order)]}
+    (out / "parting_planes.json").write_text(json.dumps(planes, indent=2))
+    rep.files += ["preview.png", "parting_planes.png", "parting_planes.json"]
+    (out / "report.json").write_text(json.dumps(asdict(rep), indent=2, default=float))
+    return rep
+
+
+PIECE_COLORS = ["#e07b39", "#3b8fd4", "#5aa469", "#a066c9", "#d4b13b", "#c44e52",
+                "#3bb5b0", "#8c564b", "#e377c2", "#7f7f7f"]
+
+
+def render_planes(tm, cells, ifaces, order, dirs, bmin, bmax, out: Path):
+    """Model (shown upright) coloured by mold piece, parting faces, pull arrows."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import matplotlib.colors as mc
+    from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+    from matplotlib.patches import Patch
+    from scipy.spatial import ConvexHull
+    num = {k: i for i, (k, _) in enumerate(order)}           # cell -> piece index
+    d = _decimate(tm, 60000)
+    owner = np.array([num.get(c, 0) for c in cells.assign(d.triangles_center)])
+    R = trimesh.transformations.rotation_matrix(math.pi, [1, 0, 0])   # upright view
+    du = d.copy(); du.apply_transform(R)
+    light = np.array([-0.4, -0.6, 0.7]); light /= np.linalg.norm(light)
+    k = 0.35 + 0.65 * np.clip(du.face_normals @ light, 0, 1)
+    fc = np.array([mc.to_rgb(PIECE_COLORS[o % 10]) for o in owner]) * k[:, None]
+    faces = []
+    seen = set()
+    for (a, b), (P, n) in ifaces.items():
+        if (b, a) in seen:
+            continue
+        seen.add((a, b))
+        t1 = np.cross(n, [0, 0, 1.0] if abs(n[2]) < 0.9 else [1.0, 0, 0]); t1 /= np.linalg.norm(t1)
+        t2 = np.cross(n, t1)
+        uv = np.c_[P @ t1, P @ t2]
+        try:
+            h = ConvexHull(uv)
+        except Exception:
+            continue
+        faces.append(trimesh.transform_points(P[h.vertices], R))
+    fig = plt.figure(figsize=(17, 6.5))
+    views = [(18, -60, "3D view (candle upright)"), (4, -90, "Front"), (85, -90, "Top")]
+    span = float(np.max(bmax - bmin)) / 2
+    ctr = trimesh.transform_points(((bmin + bmax) / 2)[None], R)[0]
+    for i, (el, az, title) in enumerate(views):
+        ax = fig.add_subplot(1, 3, i + 1, projection="3d"); ax.computed_zorder = False
+        ax.add_collection3d(Poly3DCollection(faces, facecolor=(0.25, 0.25, 0.25, 0.06),
+                                             edgecolor=(0.15, 0.15, 0.15, 0.7), linewidth=0.9))
+        ax.add_collection3d(Poly3DCollection(du.triangles, facecolors=fc, edgecolor="none"))
+        for c, (cell, j) in enumerate(order):
+            pts_c = du.triangles_center[owner == c]
+            if len(pts_c) == 0:
+                continue
+            p0 = pts_c.mean(0); v = (R[:3, :3] @ dirs[j]) * span * 0.55
+            ax.quiver(*p0, *v, color=PIECE_COLORS[c % 10], linewidth=2.5, arrow_length_ratio=0.25)
+        ax.set_xlim(ctr[0] - span, ctr[0] + span); ax.set_ylim(ctr[1] - span, ctr[1] + span)
+        ax.set_zlim(ctr[2] - span, ctr[2] + span); ax.set_box_aspect((1, 1, 1))
+        ax.view_init(elev=el, azim=az); ax.set_axis_off(); ax.set_title(title, fontsize=13)
+    fig.legend(handles=[Patch(color=PIECE_COLORS[c % 10], label=f"piece {c+1}") for c in range(len(order))]
+               + [Patch(facecolor=(0.2, 0.2, 0.2, 0.3), edgecolor="k", label="parting faces")],
+               loc="lower center", ncol=len(order) + 1, frameon=False, fontsize=11)
+    fig.text(0.5, 0.075, "Arrows: direction each piece pulls off (pieces numbered in removal order)",
+             ha="center", fontsize=10)
+    plt.tight_layout(rect=(0, 0.1, 1, 1)); fig.savefig(out, dpi=100); plt.close(fig)
+
+
+def render_preview_vec(pieces, pulls, model, out: Path, undercut_pts=None):
+    """Same as render_preview but exploding along arbitrary 3D pull vectors."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+    colors = ["#e07b39", "#3b8fd4", "#5aa469", "#a066c9", "#d4b13b", "#c44e52",
+              "#3bb5b0", "#8c564b", "#e377c2", "#7f7f7f"]
+    fig = plt.figure(figsize=(12, 6))
+    ax = fig.add_subplot(121, projection="3d")
+    span = max(p.extents.max() for p in pieces)
+    moved = []
+    for i, (p, d) in enumerate(zip(pieces, pulls)):
+        q = _decimate(p.copy(), 20000)
+        q.apply_translation(np.asarray(d) * span * 0.45)
+        moved.append(q)
+        ax.add_collection3d(Poly3DCollection(q.triangles, facecolors=_shade(q.face_normals, colors[i % 10]),
+                                             edgecolor="none"))
+    _equal_axes(ax, moved, 0)
+    ax.set_title(f"{len(pieces)}-piece mold, exploded along pull directions")
+    ax.view_init(elev=28, azim=-60); ax.set_axis_off()
+    ax2 = fig.add_subplot(122, projection="3d")
+    t = _decimate(model, 25000).triangles
+    ax2.add_collection3d(Poly3DCollection(t, alpha=0.35, facecolor="#cccccc", edgecolor="none"))
+    ax2.computed_zorder = False
+    if undercut_pts is not None and len(undercut_pts):
+        ax2.scatter(*np.asarray(undercut_pts).T, s=4, c="red")
+    _equal_axes(ax2, [model], 0)
+    ax2.set_title("Model in mold orientation (red = still locked)")
+    ax2.view_init(elev=28, azim=-60)
+    plt.tight_layout(); fig.savefig(out, dpi=110); plt.close(fig)
+
+
 def parse_args(argv=None):
     s = Settings()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -564,9 +956,11 @@ def parse_args(argv=None):
     for f, v in asdict(s).items():
         flag = "--" + f.replace("_", "-")
         if f == "pieces":
-            ap.add_argument(flag, default=v, choices=["auto", "2", "3", "4"])
+            ap.add_argument(flag, default=v, choices=["auto"] + [str(n) for n in RADIAL_COUNTS])
         elif f == "orient":
             ap.add_argument(flag, default=v, choices=["base-up", "as-is"])
+        elif f == "method":
+            ap.add_argument(flag, default=v, choices=["auto", "radial", "planes"])
         elif f == "pour":
             ap.add_argument(flag, default=v, choices=["auto", "open", "sprue"])
         else:
@@ -583,8 +977,13 @@ def main(argv=None):
           f"(~{rep.wax_grams_estimate} g wax)")
     print("Undercut area by piece count:")
     for k, v in rep.undercut_by_pieces.items():
-        print(f"  {k} pieces: {v['undercut_area_pct']:5.2f}%  (split angle {v['best_split_angle_deg']:.0f} deg)")
-    print(f"=> {rep.chosen_pieces}-piece mold, pour: {rep.pour_mode}, keys: {rep.keys_placed}, "
+        ang = v.get("best_split_angle_deg")
+        print(f"  {k} pieces: {v['undercut_area_pct']:5.2f}%" + (f"  (split angle {ang:.0f} deg)" if ang is not None else ""))
+    for dct in rep.pieces_detail:
+        print(f"  piece {dct['piece']}: pull {dct['pull_dir']}, locked {dct['locked_area_pct']}%, "
+              f"demold overlap wax {dct['wax_overlap_mm3_at_0_5mm']} mm3 / pieces "
+              f"{dct['piece_overlap_mm3_at_0_5mm']} mm3, flat on bed: {dct['print_flat_on_bed']}")
+    print(f"=> {rep.method}: {rep.chosen_pieces}-piece mold, pour: {rep.pour_mode}, keys: {rep.keys_placed}, "
           f"mold {rep.mold_dims_mm} mm, {rep.mold_volume_cm3} cm3 filament")
     for w in rep.warnings:
         print("WARNING:", w)

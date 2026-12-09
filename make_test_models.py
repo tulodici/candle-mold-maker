@@ -43,3 +43,15 @@ cs = mf.CrossSection([np.c_[r * np.cos(t), r * np.sin(t)]])
 tw = mf.Manifold.extrude(cs, 90, n_divisions=300, twist_degrees=45)
 tw = tw + mf.Manifold.sphere(20, 96).scale([1, 1, 1.3]).translate([0, 0, 90])
 save(tw, "twisted_flutes.stl")
+
+# 6. "hooded" head: recessed face under a downward-tilted brim, on a stand.
+#    Side pulls catch the recess walls, straight-forward pulls catch the brim:
+#    no radial split works, a front piece pulled forward+down (planes method) does.
+head = mf.Manifold.sphere(25, 96).translate([0, 0, 33])
+stand = mf.Manifold.cylinder(10, 9, 9, 64)
+tilt = -25
+brim = (mf.Manifold.cube([30, 20, 3], center=True)
+        .rotate([tilt, 0, 0]).translate([0, -27, 45]))
+recess = (mf.Manifold.cylinder(30, 10, 10, 64)          # along +z, then tip forward/down
+          .rotate([90 + tilt, 0, 0]).translate([0, -14, 33]))
+save(head + stand + brim - recess, "hooded_head.stl")
