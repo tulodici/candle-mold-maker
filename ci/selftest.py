@@ -38,6 +38,8 @@ for name, want in EXPECTED.items():
     if rep.method != "radial" or rep.chosen_pieces != want:
         errors.append(f"{name}: expected radial {want} pieces, got {rep.method} {rep.chosen_pieces}")
     tongues = sum(1 for x in rep.seals if x.get("kind") == "tongue")
+    if rep.pry_notches < 2:
+        errors.append(f"{name}: expected pry notches on the seams, got {rep.pry_notches}")
     want_t = {"pillar_dome": 1, "holes_3": 3}.get(name, 0)
     if tongues < want_t:
         errors.append(f"{name}: expected {want_t} tongue-and-groove seams, got {tongues}")

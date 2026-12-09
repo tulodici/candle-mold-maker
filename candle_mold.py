@@ -141,6 +141,10 @@ class Settings:
     seal_height: float = 1.5      # tongue height (mm)
     seal_margin: float = 3.0      # distance from the cavity edge to the tongue (mm)
     seal_edge: float = 2.5        # keep the tongue this far from the edges of a parting face (mm)
+    vent_d: float = 1.5           # air vent diameter (mm), 0 = no vents
+    pry_depth: float = 2.0        # pry notch depth into each side of a seam (mm), 0 = none
+    pry_width: float = 4.0        # pry notch width across the seam (mm)
+    pry_length: float = 14.0      # pry notch length along the seam (mm)
     key_d: float = 6.0            # registration cone base diameter (mm)
     key_h: float = 3.0            # registration cone height (mm)
     clearance: float = 0.25       # fit clearance for female keys (mm)
@@ -166,6 +170,8 @@ class Report:
     pour_mode: str = ""
     keys_placed: int = 0
     seals: list = field(default_factory=list)
+    vents: list = field(default_factory=list)
+    pry_notches: int = 0
     mold_dims_mm: list = field(default_factory=list)
     mold_volume_cm3: float = 0.0
     warnings: list = field(default_factory=list)
@@ -637,6 +643,26 @@ def make_mold_radial(tm, M_model, results, out: Path, s: Settings, rep: Report) 
             rep.warnings.append(f"Only {len(sites)} registration keys fit (wanted {2*n}); "
                                 "increase --wall if alignment is loose.")
 
+    # demolding aids
+    from scipy.spatial import cKDTree
+    cav_tree = cKDTree(trimesh.sample.sample_surface(to_trimesh(cavity), 60000, seed=1)[0])
+
+    def _r_out(beta):
+        u = unit(beta)[:2]
+        seg = shell.intersection(LineString([(0, 0), tuple(u * 1e4)]))
+        return max(Point(0, 0).distance(Point(c)) for c in np.asarray(seg.coords)) if not seg.is_empty else 0
+
+    seam_list = []
+    zz = np.linspace(0, H, 60)
+    for j in range(n if n > 2 else 1):
+        beta = phi + (90 if n == 2 else sector * (j + 0.5))
+        rr = np.linspace(-_r_out(beta + 180), _r_out(beta), 120) if n == 2 else np.linspace(0, _r_out(beta), 60)
+        u = unit(beta)
+        P = (rr[:, None, None] * u[None, None, :] + zz[None, :, None] * np.array([0, 0, 1.0])).reshape(-1, 3)
+        seam_list.append((P, unit(beta + 90)))
+    pieces = add_pry_notches(pieces, seam_list, shell, H, cav_tree, s, rep)
+    pieces = add_air_vents(pieces, tm, float(tm.bounds[1, 2]) - 3.0, H, s, rep)
+
     # export
     tms = []
     for i, (pc, c) in enumerate(zip(pieces, centres), 1):
@@ -906,6 +932,111 @@ def _pins(pieces, p, q, face_pts, n_qp, cells, cav_tree, bmin, bmax, s):
     return len(sites)
 
 
+# --------------------------------------------------------------------------- #
+# demolding aids: air vents and pry notches
+# --------------------------------------------------------------------------- #
+def find_air_traps(wax_t: trimesh.Trimesh, z_free: float, radius=8.0, min_nz=0.5, cluster=6.0):
+    """High points of the cavity in the pouring position (z up) where air collects
+    instead of rising to the pour opening: upward-facing surface points that are
+    the highest of everything within `radius`, below z_free. Uses dense surface
+    samples, not mesh vertices (long flat triangles have no vertices mid-face)."""
+    from scipy.spatial import cKDTree
+    w = _decimate(wax_t, 120000)
+    n_s = int(min(250000, max(40000, w.area / 0.6)))
+    v, fi = trimesh.sample.sample_surface(w, n_s, seed=3)
+    nz = w.face_normals[fi][:, 2]
+    tree = cKDTree(v)
+    cand = np.where((nz > min_nz) & (v[:, 2] < z_free))[0]
+    peaks = []
+    for i in cand:
+        nb = tree.query_ball_point(v[i], radius)
+        if v[i, 2] >= v[nb, 2].max() - 0.05:
+            peaks.append(v[i])
+    out = []
+    for p in sorted(peaks, key=lambda p: -p[2]):
+        if all(np.linalg.norm(p - q) > cluster for q in out):
+            out.append(np.asarray(p))
+    return out, w
+
+
+def add_air_vents(pieces, wax_t, z_free, H, s, rep):
+    """Vertical vent from each air trap to the top of the mold."""
+    if s.vent_d <= 0:
+        return pieces
+    traps, w = find_air_traps(wax_t, z_free)
+    vents = None
+    for p in traps:
+        blocked = w.ray.intersects_any(np.array([p + [0, 0, 0.05]]), np.array([[0, 0, 1.0]]))[0]
+        if blocked:
+            rep.vents.append(dict(at=[round(float(x), 1) for x in p], status="blocked: candle above"))
+            continue
+        c = mf.Manifold.cylinder(H + 2 - (p[2] - 0.6), s.vent_d / 2, s.vent_d / 2, 24) \
+              .translate([float(p[0]), float(p[1]), float(p[2]) - 0.6])
+        vents = c if vents is None else vents + c
+        rep.vents.append(dict(at=[round(float(x), 1) for x in p], status="vented"))
+    if vents is not None:
+        pieces = [pc - vents for pc in pieces]
+    blocked = [v_ for v_ in rep.vents if v_["status"] != "vented"]
+    if blocked:
+        rep.warnings.append(f"{len(blocked)} air trap(s) have candle directly above them, so no straight "
+                            "vent fits: tilt the mold while pouring or drill a vent by hand.")
+    return pieces
+
+
+def add_pry_notches(pieces, seams, outline, H, cav_tree, s, rep):
+    """V-notches straddling each seam on the outside of the block (two per seam,
+    on the side faces), for a flat screwdriver to twist the pieces apart.
+    seams: list of (points_on_seam_face, unit_normal); outline: shapely polygon
+    of the block's footprint."""
+    if s.pry_depth <= 0:
+        return pieces
+    from shapely.geometry import Point as SPoint
+    ext = outline.exterior
+    coords = np.asarray(ext.coords)
+    notches = None
+    count = 0
+    for P, n in seams:
+        n = np.asarray(n, float); n /= np.linalg.norm(n)
+        if abs(n[2]) > 0.7:          # (near-)horizontal seam: its outer edge runs round the sides
+            pass
+        # points of this seam on the outside of the block, away from top/bottom and corners
+        d_out = np.array([ext.distance(SPoint(x, y)) for x, y in P[:, :2]])
+        side = P[(d_out < 1.0) & (P[:, 2] > 0.15 * H) & (P[:, 2] < 0.85 * H)]
+        if len(side) == 0:
+            continue
+        # spread: pick 2 far-apart sites
+        picks = [side[np.argmin(side[:, 2])]]
+        far = side[np.argmax(np.linalg.norm(side - picks[0], axis=1))]
+        if np.linalg.norm(far - picks[0]) > 25:
+            picks.append(far)
+        for c in picks:
+            # outward normal of the nearest outline edge
+            q = ext.interpolate(ext.project(SPoint(c[0], c[1])))
+            k = int(np.argmin([SPoint(*coords[i]).distance(q) + SPoint(*coords[i + 1]).distance(q)
+                               for i in range(len(coords) - 1)]))
+            e2 = coords[k + 1] - coords[k]
+            m = np.array([e2[1], -e2[0], 0.0]); m /= np.linalg.norm(m)
+            if outline.contains(SPoint(*(np.array([q.x, q.y]) + m[:2] * 0.5))):
+                m = -m
+            c = np.array([q.x, q.y, c[2]])
+            if cav_tree.query(c - m * (s.pry_depth + 2.0))[0] < 2.0:   # keep clear of the cavity
+                continue
+            e = np.cross(n, m)
+            if np.linalg.norm(e) < 0.3:
+                continue
+            e /= np.linalg.norm(e)
+            T = np.eye(4); T[:3, 0], T[:3, 1], T[:3, 2], T[:3, 3] = n, m, e, c
+            half = s.pry_width / 2
+            tri = Polygon([(-half, 0.6), (half, 0.6), (0, -s.pry_depth)])
+            prism = transform_manifold(extrude(tri, -s.pry_length / 2, s.pry_length / 2), T)
+            notches = prism if notches is None else notches + prism
+            count += 1
+    if notches is not None:
+        pieces = [pc - notches for pc in pieces]
+    rep.pry_notches = count
+    return pieces
+
+
 def make_mold_planes(tm, M_model, out: Path, s: Settings, rep: Report) -> Report:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import parting
@@ -1075,6 +1206,14 @@ def make_mold_planes(tm, M_model, out: Path, s: Settings, rep: Report) -> Report
         rep.warnings.append(f"Seam(s) between pieces {', '.join(unsealed)} have no tongue or pins: "
                             "those pieces slide along the seam when they come off, so a ridge would "
                             "jam. Seal those seams from outside (putty or tape) and align by hand.")
+
+    # --- demolding aids: pry notches on every seam, vents at air traps ------------
+    seam_list, seen = [], set()
+    for (a, b), (P, n_ab) in ifaces.items():
+        if (b, a) not in seen:
+            seen.add((a, b)); seam_list.append((P, n_ab))
+    pieces = add_pry_notches(pieces, seam_list, shell, H, cav_tree, s, rep)
+    pieces = add_air_vents(pieces, tm, float(tm.bounds[1, 2]) - 3.0, H, s, rep)
 
     # --- export ------------------------------------------------------------------
     tms, downs = [], []
@@ -1390,7 +1529,8 @@ def main(argv=None):
               f"{dct['piece_overlap_mm3_at_0_5mm']} mm3, flat on bed: {dct['print_flat_on_bed']}, "
               f"overhang {dct.get('print_overhang_cm2')} cm2 (cavity {dct.get('print_cavity_overhang_cm2')})")
     print(f"=> {rep.method}{' (' + rep.plane_tier + ' planes' + (', layout ' + rep.layout if rep.layout else '') + ')' if rep.plane_tier else ''}: {rep.chosen_pieces}-piece mold, pour: {rep.pour_mode}, "
-          f"seams: {_seal_summary(rep)}, "
+          f"seams: {_seal_summary(rep)}, pry notches: {rep.pry_notches}, "
+          f"air vents: {sum(1 for v in rep.vents if v['status'] == 'vented')}, "
           f"mold {rep.mold_dims_mm} mm, {rep.mold_volume_cm3} cm3 filament")
     for w in rep.warnings:
         print("WARNING:", w)

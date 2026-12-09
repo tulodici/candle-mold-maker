@@ -128,6 +128,13 @@ By default (`--seal tongue`), every seam where it can work gets a **tongue-and-g
 - `report.json` lists every seam under `seals`: which pieces, `tongue` / `low tongue` / `pins` / `none`, length, and pull angle.
 - `--seal pins` uses the old registration cones; `--seal none` uses nothing.
 
+### Demolding aids: pry notches and air vents
+
+- **Pry notches.** Every seam gets small V-notches where it meets the outside of the block: two per seam, on the side faces, 4 mm wide, 2 mm deep into each piece and 14 mm long. Twist a flat screwdriver or putty knife in one to crack the pieces apart, so the force goes into the mold rather than the candle. They stop short of the seal ridges and stay at least 2 mm from the cavity. Size: `--pry-width`, `--pry-depth`, `--pry-length`; `--pry-depth 0` turns them off.
+- **Air vents.** The tool looks for high points of the cavity in the pouring position (mold upside down) where an air bubble would collect instead of rising out through the pour opening. From each one it drills a 1.5 mm vent straight up to the top of the mold (`--vent-d`; `0` turns them off). When wax appears in a vent, that pocket is full. Afterwards, trim the thin wax sprue off the candle. A trap with part of the candle directly above it can't take a straight vent; the report says so, and you tilt the mold while pouring instead.
+  - Examples: the character head has 2 traps, in the face recess under the brim; the cactus and the test shapes have none.
+- `report.json` lists `pry_notches` and every vent under `vents`.
+
 ## 4. Print settings
 
 | Setting | Recommendation |
@@ -161,7 +168,7 @@ By default (`--seal tongue`), every seam where it can work gets a **tongue-and-g
    `report.json` gives the wax mass. Melt about 15% extra for the top-up pour.
 5. Pour slowly into the opening and tap the mold to release bubbles.
 6. **Top-up.** Wax shrinks and leaves a sinkhole around the wick. After 1–2 h, poke relief holes next to the wick and pour again at ~5 °C hotter.
-7. Let it cool completely (several hours; a short fridge stint at the end helps release). Release the clamps and take the pieces off in numbered order, each along its pull direction (peel them, if printed in TPU).
+7. Let it cool completely (several hours; a short fridge stint at the end helps release). Release the clamps, twist a flat screwdriver in a pry notch to crack each seam, and take the pieces off in numbered order, each along its pull direction (peel them, if printed in TPU). Trim the wax sprues left by the air vents.
 8. Trim the wick at the tip. Level the base, which is the pour face, on a warm pan or with a heat gun. Buff the seams with nylon tights.
 
 ## 7. When the tool warns you
@@ -192,6 +199,8 @@ A small locked fraction (≲ 0.5%) is usually fine. Paraffin and soy shrink 5–
 | `--wick-d` | 2.5 | Wick channel diameter, mm |
 | `--material` | rigid | `rigid` (PLA/PETG) or `tpu` (TPU 95A: ridges on every seam, low beads on sliding seams, 0.15 mm clearance) |
 | `--low-seal-height` / `--low-seal-width` | 0.8 / 2 | TPU: bead size on sliding seams, mm |
+| `--vent-d` | 1.5 | Air vent diameter, mm; 0 = no vents |
+| `--pry-depth` / `--pry-width` / `--pry-length` | 2 / 4 / 14 | Pry notches on the seams, mm; depth 0 = none |
 | `--seal` | tongue | `tongue` (ridge and slot around the cavity), `pins`, `none` |
 | `--seal-width` / `--seal-height` | 3 / 1.5 | Tongue base width / height, mm |
 | `--seal-margin` / `--seal-edge` | 3 / 2.5 | Tongue distance from the cavity / from the edges of a seam, mm |
