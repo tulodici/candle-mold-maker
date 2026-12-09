@@ -1,0 +1,2 @@
+# Example per-model options: copy to models/<name>.args (same name as the STL)
+--pieces auto --wall 6 --clearance 0.25

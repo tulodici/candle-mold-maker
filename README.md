@@ -1,0 +1,184 @@
+# STL → 3D-printable candle mold (2, 3 or 4 pieces)
+
+`candle_mold.py` takes a candle model and builds a rigid, printable multi-part mold. It picks the piece count from the geometry, adds registration keys, a pour opening, a wick channel and strap grooves, and exports print-ready STLs that need no supports inside the cavity.
+
+```
+pip install -r requirements.txt
+python candle_mold.py my_candle.stl -o my_candle_mold
+```
+
+---
+
+## 1. Prepare the model
+
+| Check | Why | Fix in |
+|---|---|---|
+| **Units in mm, real size** | Mold walls/keys are in mm | Slicer / Blender scale |
+| **Watertight, single solid** | Booleans need a closed volume | Meshmixer *Make Solid*, Blender *3D-Print Toolbox*, PrusaSlicer *Fix model* |
+| **Standing upright, base at the bottom** | The tool flips it so the base becomes the pour opening | Any CAD/mesh tool |
+| **A vertical line through the middle stays inside the candle** | That line is the wick | Re-orient, or straighten the model |
+| **Under ~500k triangles** | Speed only | Decimate |
+| **No feature thinner than ~3 mm** | Thin wax snaps when you demold, and thin mold ribs break | Thicken in CAD |
+
+The script repairs small defects itself (merges vertices, fixes normals, fills small holes). If the mesh still isn't watertight, it stops and says so.
+
+## 2. Run it
+
+```
+python candle_mold.py candle.stl -o out                 # auto: 2 → 3 → 4 pieces
+python candle_mold.py candle.stl -o out --pieces 3      # force a piece count
+python candle_mold.py candle.stl -o out --wall 8 --wick-d 3
+```
+
+Console summary (example, twisted fluted candle):
+
+```
+Undercut area by piece count:
+  2 pieces: 16.78%  (split angle 40 deg)
+  3 pieces:  4.90%  (split angle 20 deg)
+  4 pieces:  0.17%  (split angle 20 deg)
+=> 4-piece mold, pour: open, keys: 8, mold [83.3, 83.3, 125.0] mm, 357.4 cm3 filament
+```
+
+### Outputs
+
+| File | What |
+|---|---|
+| `piece_N_print.stl` | **Print these.** Already oriented: outer face on the bed, cavity facing up |
+| `piece_N_assembled.stl` | Pieces in assembled position (for checking in a viewer or slicer) |
+| `wick_centering_bar.stl` | Bar that sits across the pour opening and holds the wick centered |
+| `model_in_mold_orientation.stl` | Your model as positioned inside the mold |
+| `preview.png` | Exploded view + model with undercuts marked in red |
+| `report.json` | Dimensions, wax estimate (g), undercut % per piece count, warnings |
+
+## 3. How the tool decides (what happens inside)
+
+1. **Orient.** It flips the candle so its base is on top (the pour opening) and the tip is down (the wick exits through the floor). The wick axis is the vertical line through the center of mass, placed at X = Y = 0.
+2. **Undercut analysis.** About 6,000 points are sampled over the surface, weighted by area. For each piece count N = 2, 3, 4 and each split angle (5° steps), every point belongs to the piece whose sector contains it. That piece pulls radially outward along its center direction *d*. A point is **locked** if
+   - its normal faces away from *d* (the mold would have to move into the wax), or
+   - a ray from it along *d* hits the candle again (something overhangs it).
+
+   The locked fraction of the surface is the undercut score. The tool picks the **fewest pieces with ≤ 0.5% locked** (`--undercut-tol`). Among equally good angles, it takes the one with the smallest mold footprint.
+3. **Shell.** The outline is a rectangle for 2 or 4 pieces and a hexagon for 3. Each side is offset from the model by `--wall`. The sides that the parting planes run into get extra width as a flange, so the keys fit. Height runs from the floor to the candle base plus `--reservoir`.
+4. **Cavity.** It is made of:
+   - the model;
+   - the pour opening: the base cross-section extruded up through the top (*open*), or a cone funnel at the highest point if the top is too small to pour into (*sprue*);
+   - a Ø `--wick-d` channel down the axis through the floor.
+5. **Split.** The shell is cut into N wedges around the wick axis. All parting planes contain the axis, so every piece carries part of the wick channel. You lay the wick in rather than threading it.
+6. **Registration keys.** Each parting plane gets two truncated cones, placed between the cavity and the outer wall. They are male on one piece and female, with `--clearance`, on the next.
+7. **Strap grooves.** Two shallow channels around the outside hold rubber bands or zip ties.
+8. **Print orientation.** Each piece is rotated so its pull direction points down into the bed. A piece with no undercut along its pull direction then has a cavity with **no overhangs**, so it prints without supports and the cavity comes out as clean top surfaces.
+
+## 4. Print settings
+
+| Setting | Recommendation |
+|---|---|
+| Material | **PETG** (softens around 80 °C) is the safe default. **PLA** works if you pour wax at or below ~65 °C. **TPU 95A** for shapes with undercuts the tool can't remove |
+| Layer height | 0.12–0.16 mm (cavity finish = candle finish) |
+| Walls / perimeters | 4+ (watertight, stiff) |
+| Infill | 20–30%. It's not structural, but it stops wax that seeps in from going into empty voids |
+| Supports | None |
+| Seam | Rear/aligned, so the seam doesn't run across the cavity |
+
+## 5. Finish the mold
+
+1. Remove brim and stringing. Dry-fit the pieces: the keys should seat by hand. If they're tight, rerun with `--clearance 0.35`.
+2. **Cavity surface** (optional, for glossy candles): sand 400 → 800 → 1500 wet. Or brush on a thin coat of a 3D-print epoxy coating (e.g. XTC-3D) and sand lightly once it cures.
+3. Wipe on **mold release**: silicone spray, or a drop of dish soap in water. Re-apply every few casts.
+
+## 6. Cast
+
+1. Thread the wick through the floor hole. Seal the outside with mold putty, poster tack or a dab of hot glue.
+2. Close the mold so the wick lies in the half-channels. Strap it in the grooves with rubber bands or zip ties. Seal the outside of the parting lines with tape or putty if your wax runs very thin.
+3. Pull the wick taut and clip it into the **wick-centering bar** across the pour opening.
+4. Heat the wax (thermometer!). Typical pour temperatures:
+
+   | Wax | Pour °C |
+   |---|---|
+   | Paraffin pillar | 70–80 (PETG mold) / 65 max (PLA) |
+   | Soy pillar / blend | 60–70 |
+   | Beeswax | 65–75 |
+
+   `report.json` gives the wax mass. Melt about 15% extra for the top-up pour.
+5. Pour slowly into the opening and tap the mold to release bubbles.
+6. **Top-up.** Wax shrinks and leaves a sinkhole around the wick. After 1–2 h, poke relief holes next to the wick and pour again at ~5 °C hotter.
+7. Let it cool completely (several hours; a short fridge stint at the end helps release). Undo the straps and pull the pieces straight out along their pull directions.
+8. Trim the wick at the tip. Level the base, which is the pour face, on a warm pan or with a heat gun. Buff the seams with nylon tights.
+
+## 7. When the tool warns you
+
+| Warning | Meaning | What to do |
+|---|---|---|
+| *No rigid split is undercut-free* | Some surfaces (red in `preview.png`) lock every radial split | (a) Print the mold in **TPU 95A** so it flexes off. (b) Edit the model to remove the undercut. (c) Print the *candle* as a master and make a silicone mold from it, the best option for very organic shapes |
+| *Piece N came out as several loose bodies* | A parting plane cuts through a core or thin feature | Try another `--pieces`, or rotate the model about Z before running |
+| *Only K registration keys fit* | Not enough wall at the parting planes | Increase `--wall` or decrease `--key-d` |
+| *Wick axis does not pass through the model* | The center-of-mass vertical misses the candle (bent or leaning shape) | Re-orient so a straight vertical line runs through it, and use `--orient as-is` if you already flipped it |
+
+A small locked fraction (≲ 0.5%) is usually fine. Paraffin and soy shrink 5–10% as they cool and pull away from the walls, and mold release covers the rest.
+
+## 8. All options
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--pieces` | auto | `auto`, `2`, `3`, `4` |
+| `--orient` | base-up | `base-up` flips a standing candle; `as-is` uses the STL orientation (pour face must be +Z) |
+| `--wall` | 6 | Min. wall around the cavity, mm |
+| `--floor` | 5 | Floor thickness under the tip, mm |
+| `--reservoir` | 4 | Extra mold height above the candle base, mm |
+| `--wick-d` | 2.5 | Wick channel diameter, mm |
+| `--key-d` / `--key-h` | 6 / 3 | Registration cone base diameter / height, mm |
+| `--clearance` | 0.25 | Key fit clearance, mm (0.2 tight, 0.35 loose) |
+| `--groove-depth` / `--groove-w` | 1.5 / 6 | Strap grooves; depth 0 disables them |
+| `--pour` | auto | `open` (base footprint), `sprue` (funnel), or `auto` |
+| `--sprue-d` | 12 | Sprue diameter if used, mm |
+| `--undercut-tol` | 0.005 | Max locked surface fraction for a rigid split |
+| `--angle-step` | 5 | Split-angle search resolution, deg |
+| `--samples` | 6000 | Surface samples for the analysis |
+
+## 9. Limits
+
+- Splits are **radial**: vertical parting planes through the wick axis, which is how nearly all multi-part candle molds work. Horizontal splits and core pieces aren't generated.
+- The undercut test is a sampling estimate. A tiny locked feature can slip between samples, so raise `--samples` for very detailed models.
+- Air traps: wax fills from the top and air escapes the same way. Downward-facing pockets (relative to the mold orientation) can trap a bubble. Tap the mold while pouring, or drill a 1 mm vent at the pocket.
+
+## Running it on GitHub Actions
+
+The same pipeline runs on GitHub (`.github/workflows/`):
+- **Push an STL into `models/`** (with an optional `models/<name>.args`): *Build candle molds* builds the new or changed models.
+- **Manual run:** *Actions → Build candle molds → Run workflow*. Optional inputs: `model` (one STL) and `extra_args`.
+- **Results:** open the run page. The summary table is shown there, and the **candle-molds** artifact (zip) has every output. It's kept for 30 days.
+- **Self-test** runs on changes to the tool and on pull requests.
+
+## Running it in GitLab CI
+
+The repo includes a pipeline (`.gitlab-ci.yml`, `ci/`) that builds molds on GitLab's runners, so you don't need Python locally.
+
+**Setup (once)**
+1. Create a GitLab project and push this folder to it.
+2. Make sure the project has a runner. GitLab.com shared runners work out of the box. On a self-managed instance, any Docker runner works.
+3. Optional: if your STLs are large (> 10 MB), enable Git LFS on the project and run `git lfs track "*.stl"` before adding them.
+
+**Everyday use**
+- **Push an STL into `models/`.** The `build_molds` job builds only the STLs that are new or changed in that push.
+- **Per-model options:** add `models/<same-name>.args` containing CLI flags, e.g. `--pieces 3 --wall 8`. Changing an `.args` file rebuilds that model.
+- **Manual run:** *Build → Pipelines → Run pipeline*. Leave the variables empty to rebuild every model, or set
+  - `MODEL` = `models/my_candle.stl` to build one file
+  - `EXTRA_ARGS` = e.g. `--pieces 4 --clearance 0.35`, to try options without committing them
+- **Results:** open the job, then *Artifacts → Download* (zip) or *Browse*. You get `molds/<model>/` (print STLs, preview, report), one log per model and `SUMMARY.md` (pieces, undercut %, wax grams, filament, warnings). The table is also printed at the end of the job log. Artifacts are kept for 30 days. In merge requests they appear as **"Candle molds"**.
+- **Self-test:** when `candle_mold.py` changes, the `selftest` job regenerates the test shapes and checks piece counts, watertightness and zero overlap before any molds are built.
+
+A job fails only if a model can't be processed at all, for example a non-watertight mesh. Geometry warnings, such as undercuts, show in the summary but don't fail the pipeline.
+
+## Test models
+
+`python make_test_models.py test_models` generates the shapes used for validation:
+
+| Model | Result |
+|---|---|
+| `pillar_dome.stl`: tapered pillar, domed top, decorative ring groove | 2 pieces, 0% undercut |
+| `holes_3.stl`: 3 radial blind holes at 120° | 3 pieces (2 → 4.0%, 4 → 3.1%) |
+| `holes_4.stl`: 4 radial blind holes at 90° | 4 pieces (2 → 4.7%, 3 → 5.1%) |
+| `holes_6.stl`: 6 radial holes at 60° | No rigid split; warns, suggests TPU or silicone |
+| `twisted_flutes.stl`: 8 flutes, 45° twist, 156k tris | 4 pieces, 0.17%; runs in ~4 s |
+
+On every rigid case the pieces are watertight, overlap by 0 mm³, and print with no overhangs inside the cavity.

@@ -1,0 +1,596 @@
+#!/usr/bin/env python3
+"""
+candle_mold.py - turn a candle STL into a 3D-printable 2, 3 or 4-piece mold.
+
+Pipeline
+  1. Load + repair the STL, check it is watertight.
+  2. Orient: by default flip it so the candle's flat base is up (that becomes
+     the pour opening) and the tip points down (the wick exits through the floor).
+  3. Undercut analysis: for N = 2, 3, 4 radial pieces and every split angle,
+     ray-cast the surface along each piece's pull direction. Pick the fewest
+     pieces whose undercut area is below the threshold.
+  4. Build the mold: shell (rectangle or hexagon fitted to the model) minus
+     cavity (model + pour opening + wick channel), strap grooves outside.
+  5. Split the shell into N wedges around the wick axis, add male/female
+     registration cones on every parting face.
+  6. Export assembled pieces, print-ready pieces (outer face on the bed,
+     cavity facing up, so no supports in the cavity), a wick-centering bar,
+     a preview PNG and a JSON report.
+
+Usage
+  python candle_mold.py model.stl -o out_dir            # auto 2/3/4 pieces
+  python candle_mold.py model.stl -o out_dir --pieces 3 # force piece count
+  python candle_mold.py --help
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+from dataclasses import dataclass, asdict, field
+from pathlib import Path
+
+import numpy as np
+import trimesh
+import manifold3d as mf
+from shapely.geometry import Polygon, LineString, Point, box as sbox
+from shapely.ops import unary_union
+
+KEY_MARGIN = 2.0   # min material around a registration key (mm)
+WAX_DENSITY = 0.90  # g/cm^3, paraffin / soy are ~0.86-0.92
+
+
+# --------------------------------------------------------------------------- #
+# mesh conversion helpers
+# --------------------------------------------------------------------------- #
+def to_manifold(tm: trimesh.Trimesh) -> mf.Manifold:
+    mesh = mf.Mesh(vert_properties=np.asarray(tm.vertices, dtype=np.float32),
+                   tri_verts=np.asarray(tm.faces, dtype=np.uint32))
+    m = mf.Manifold(mesh)
+    if m.status() != mf.Error.NoError:
+        raise ValueError(f"manifold conversion failed: {m.status()}")
+    return m
+
+
+def to_trimesh(m: mf.Manifold) -> trimesh.Trimesh:
+    mesh = m.to_mesh()
+    return trimesh.Trimesh(vertices=np.asarray(mesh.vert_properties)[:, :3],
+                           faces=np.asarray(mesh.tri_verts), process=True)
+
+
+def transform_manifold(m: mf.Manifold, T: np.ndarray) -> mf.Manifold:
+    """Apply a 4x4 homogeneous transform."""
+    return m.transform(np.asarray(T[:3, :4], dtype=np.float64))
+
+
+def polygon_to_cs(poly) -> mf.CrossSection:
+    """shapely (Multi)Polygon -> manifold CrossSection."""
+    polys = [poly] if poly.geom_type == "Polygon" else list(poly.geoms)
+    loops = []
+    for p in polys:
+        ext = np.asarray(p.exterior.coords)[:-1]
+        if Polygon(ext).exterior.is_ccw is False:
+            ext = ext[::-1]
+        loops.append(ext)
+        for hole in p.interiors:
+            h = np.asarray(hole.coords)[:-1]
+            if Polygon(h).exterior.is_ccw:
+                h = h[::-1]
+            loops.append(h)
+    return mf.CrossSection(loops)  # Positive fill rule: CW loops become holes
+
+
+def extrude(poly, z0: float, z1: float) -> mf.Manifold:
+    return mf.Manifold.extrude(polygon_to_cs(poly), z1 - z0).translate([0, 0, z0])
+
+
+def cs_to_shapely(cs: mf.CrossSection):
+    polys = [Polygon(p) for p in cs.to_polygons() if len(p) >= 3]
+    if not polys:
+        return Polygon()
+    # even-odd style rebuild: outer loops ccw, holes cw
+    outers = [p for p in polys if p.exterior.is_ccw]
+    holes = [p for p in polys if not p.exterior.is_ccw]
+    shape = unary_union([Polygon(p.exterior.coords) for p in outers])
+    for h in holes:
+        shape = shape.difference(Polygon(h.exterior.coords))
+    return shape.buffer(0)
+
+
+def rot_z(deg: float) -> np.ndarray:
+    return trimesh.transformations.rotation_matrix(math.radians(deg), [0, 0, 1])
+
+
+def unit(a_deg: float) -> np.ndarray:
+    a = math.radians(a_deg)
+    return np.array([math.cos(a), math.sin(a), 0.0])
+
+
+# --------------------------------------------------------------------------- #
+# settings
+# --------------------------------------------------------------------------- #
+@dataclass
+class Settings:
+    pieces: str = "auto"          # auto | 2 | 3 | 4
+    orient: str = "base-up"       # base-up | as-is
+    wall: float = 6.0             # min wall around the cavity (mm)
+    floor: float = 5.0            # mold floor under the candle tip (mm)
+    reservoir: float = 4.0        # extra height above candle base (mm)
+    wick_d: float = 2.5           # wick channel diameter (mm)
+    key_d: float = 6.0            # registration cone base diameter (mm)
+    key_h: float = 3.0            # registration cone height (mm)
+    clearance: float = 0.25       # fit clearance for female keys (mm)
+    groove_depth: float = 1.5     # strap groove depth (0 = none)
+    groove_w: float = 6.0
+    undercut_tol: float = 0.005   # max undercut area fraction accepted
+    angle_step: float = 5.0       # split angle search step (deg)
+    samples: int = 6000           # surface samples for undercut analysis
+    pour: str = "auto"            # auto | open | sprue
+    sprue_d: float = 12.0
+    seed: int = 1
+
+
+@dataclass
+class Report:
+    input: str = ""
+    model_dims_mm: list = field(default_factory=list)
+    model_volume_cm3: float = 0.0
+    wax_grams_estimate: float = 0.0
+    undercut_by_pieces: dict = field(default_factory=dict)
+    chosen_pieces: int = 0
+    split_angle_deg: float = 0.0
+    pour_mode: str = ""
+    keys_placed: int = 0
+    mold_dims_mm: list = field(default_factory=list)
+    mold_volume_cm3: float = 0.0
+    warnings: list = field(default_factory=list)
+    files: list = field(default_factory=list)
+
+
+# --------------------------------------------------------------------------- #
+# 1-2. load, repair, orient
+# --------------------------------------------------------------------------- #
+def load_model(path: Path, s: Settings, rep: Report) -> trimesh.Trimesh:
+    tm = trimesh.load_mesh(path, force="mesh")
+    tm.merge_vertices()
+    tm.update_faces(tm.nondegenerate_faces())
+    tm.update_faces(tm.unique_faces())
+    tm.remove_unreferenced_vertices()
+    trimesh.repair.fix_normals(tm)
+    if not tm.is_watertight:
+        trimesh.repair.fill_holes(tm)
+    if not tm.is_watertight:
+        raise SystemExit("ERROR: model is not watertight even after repair. "
+                         "Fix it first (e.g. Meshmixer 'Make Solid', PrusaSlicer "
+                         "'Fix through Netfabb', or Blender 3D-Print toolbox).")
+    if tm.volume < 0:
+        tm.invert()
+
+    if s.orient == "base-up":
+        # candle stands on min-Z; flip 180 deg about X so the base is on top
+        tm.apply_transform(trimesh.transformations.rotation_matrix(math.pi, [1, 0, 0]))
+
+    # wick axis: vertical line through the XY centre of mass,
+    # fall back to the centroid of the top (base) slice if it misses the model
+    cx, cy = tm.center_mass[:2]
+    if not _vertical_hits(tm, cx, cy):
+        top = tm.section(plane_origin=[0, 0, tm.bounds[1, 2] - 0.5], plane_normal=[0, 0, 1])
+        if top is not None:
+            cx, cy = top.vertices[:, :2].mean(0)
+        if not _vertical_hits(tm, cx, cy):
+            rep.warnings.append("Wick axis does not pass through the model; wick "
+                                "channel omitted. Use --orient as-is and pre-orient "
+                                "the STL so a vertical line passes through it.")
+    tm.apply_translation([-cx, -cy, s.floor - tm.bounds[0, 2]])
+    rep.model_dims_mm = [round(float(v), 2) for v in tm.extents]
+    rep.model_volume_cm3 = round(tm.volume / 1000, 2)
+    rep.wax_grams_estimate = round(tm.volume / 1000 * WAX_DENSITY, 1)
+    return tm
+
+
+def _vertical_hits(tm, x, y) -> bool:
+    o = np.array([[x, y, tm.bounds[0, 2] - 10]])
+    return bool(tm.ray.intersects_any(o, np.array([[0, 0, 1.0]]))[0])
+
+
+# --------------------------------------------------------------------------- #
+# 3. undercut analysis
+# --------------------------------------------------------------------------- #
+def undercut_analysis(tm: trimesh.Trimesh, s: Settings, rep: Report):
+    rng = np.random.default_rng(s.seed)
+    n_s = min(s.samples, max(len(tm.faces) * 3, 500))
+    pts, fidx = trimesh.sample.sample_surface(tm, n_s, seed=s.seed)
+    nrm = tm.face_normals[fidx]
+    theta = np.degrees(np.arctan2(pts[:, 1], pts[:, 0])) % 360
+    eps = 1e-3 * float(tm.scale)
+
+    # occlusion per discrete direction: blocked[k, i] = point i can't move along dir k
+    step = s.angle_step
+    dirs = np.arange(0, 360, step)
+    blocked = np.zeros((len(dirs), n_s), dtype=bool)
+    for k, a in enumerate(dirs):
+        d = unit(a)
+        facing_away = nrm @ d < -0.02          # mold would have to move into the wax
+        cand = ~facing_away
+        # start the ray just off the surface (along the normal) so rays that
+        # graze flat faces parallel to the pull direction don't self-hit
+        o = pts[cand] + nrm[cand] * eps + d * eps
+        hit = tm.ray.intersects_any(o, np.tile(d, (len(o), 1)))
+        b = facing_away.copy()
+        b[np.where(cand)[0][hit]] = True
+        blocked[k] = b
+
+    results = {}
+    for n in (2, 3, 4):
+        sector = 360.0 / n
+        best = None
+        for phi in np.arange(0, sector, step):
+            centres = (phi + sector * np.arange(n)) % 360
+            # which piece owns each sample (nearest centre direction)
+            diff = (theta[:, None] - centres[None, :] + 180) % 360 - 180
+            owner = np.argmin(np.abs(diff), axis=1)
+            k_idx = np.round(centres / step).astype(int) % len(dirs)
+            uc = blocked[k_idx[owner], np.arange(n_s)]
+            frac = float(uc.mean())
+            # tie-break: smaller shell footprint
+            area = shell_polygon(tm, n, phi, s).area
+            key = (round(frac, 4), round(area, -1), phi)
+            if best is None or key < best[0]:
+                best = (key, phi, frac, uc)
+        results[n] = {"angle": float(best[1]), "undercut_fraction": best[2],
+                      "undercut_points": pts[best[3]]}
+        rep.undercut_by_pieces[str(n)] = {"best_split_angle_deg": float(best[1]),
+                                          "undercut_area_pct": round(100 * best[2], 2)}
+    return results
+
+
+def choose_pieces(results, s: Settings, rep: Report) -> int:
+    if s.pieces != "auto":
+        return int(s.pieces)
+    for n in (2, 3, 4):
+        if results[n]["undercut_fraction"] <= s.undercut_tol:
+            return n
+    best = min((2, 3, 4), key=lambda n: (results[n]["undercut_fraction"], n))
+    rep.warnings.append(
+        f"No rigid split is undercut-free (best: {best} pieces, "
+        f"{100*results[best]['undercut_fraction']:.1f}% of surface locked). Options: "
+        "print the mold in TPU 95A so it can flex off, simplify the undercuts, or "
+        "use this print as a master for a silicone mold. Red dots in preview.png show where.")
+    return best
+
+
+# --------------------------------------------------------------------------- #
+# 4. mold body
+# --------------------------------------------------------------------------- #
+def shell_polygon(tm: trimesh.Trimesh, n: int, phi: float, s: Settings):
+    """Convex outline: half-planes facing each pull direction (and, for n=3,
+    the parting directions too -> hexagon), offset by the wall thickness."""
+    if n == 3:
+        normals = [phi + 60 * i for i in range(6)]
+    else:  # 2 and 4 -> rectangle aligned with the pull directions
+        normals = [phi + 90 * i for i in range(4)]
+    sector = 360 / n
+    bounds_dirs = [(phi + sector * (j + 0.5)) % 360 for j in range(n)]
+    # faces the parting planes run into get a flange wide enough for the keys
+    flange = s.key_d + 2 * KEY_MARGIN + 1.0
+    xy = tm.vertices[:, :2]
+    R = 10 * float(tm.scale) + 100
+    shape = sbox(-R, -R, R, R)
+    for a in normals:
+        u = unit(a)[:2]
+        on_parting = any(abs((a - b + 180) % 360 - 180) < 1e-6 for b in bounds_dirs)
+        off = float((xy @ u).max()) + max(s.wall, flange if on_parting else 0) + s.groove_depth
+        # half-plane p.u <= off
+        c = u * off
+        t = np.array([-u[1], u[0]])
+        hp = Polygon([c + t * R, c + t * R - u * 2 * R, c - t * R - u * 2 * R, c - t * R])
+        shape = shape.intersection(hp)
+    return shape
+
+
+def build_cavity(tm, M_model, H, s: Settings, rep: Report) -> mf.Manifold:
+    z_top = float(tm.bounds[1, 2])
+    cavity = M_model
+
+    # pour opening
+    sec = M_model.slice(z_top - 0.5)
+    top_poly = cs_to_shapely(sec)
+    mode = s.pour
+    if mode == "auto":
+        mode = "open" if top_poly.area >= math.pi * 8 ** 2 else "sprue"
+    if mode == "open" and not top_poly.is_empty:
+        cavity = cavity + extrude(top_poly, z_top - 0.5, H + 1)
+    else:
+        mode = "sprue"
+        near_top = tm.vertices[tm.vertices[:, 2] > z_top - 1.0]
+        sx, sy = near_top[:, :2].mean(0)
+        r = s.sprue_d / 2
+        cone = mf.Manifold.cylinder(H + 1 - (z_top - 1), r, r * 1.8, 48).translate([sx, sy, z_top - 1])
+        cavity = cavity + cone
+    rep.pour_mode = mode
+
+    # wick channel along the axis, from below the floor into the model
+    o = np.array([[0.0, 0.0, -1.0]])
+    locs, _, _ = tm.ray.intersects_location(o, np.array([[0, 0, 1.0]]))
+    if len(locs):
+        z_hit = float(locs[:, 2].min())
+        ch = mf.Manifold.cylinder(z_hit + 2, s.wick_d / 2, s.wick_d / 2, 24).translate([0, 0, -1])
+        cavity = cavity + ch
+    return cavity
+
+
+def strap_grooves(shell, H, s: Settings):
+    if s.groove_depth <= 0:
+        return None
+    inner = shell.buffer(-s.groove_depth, join_style=2)
+    ring = shell.buffer(5, join_style=2).difference(inner)
+    out = None
+    for zc in (0.3 * H, 0.75 * H):
+        g = extrude(ring, zc - s.groove_w / 2, zc + s.groove_w / 2)
+        out = g if out is None else out + g
+    return out
+
+
+def wedge(phi_c: float, half: float, R: float, z0: float, z1: float) -> mf.Manifold:
+    a = np.radians(np.linspace(phi_c - half, phi_c + half, 16))
+    pts = [(0.0, 0.0)] + [(R * math.cos(t), R * math.sin(t)) for t in a]
+    return extrude(Polygon(pts), z0, z1)
+
+
+# --------------------------------------------------------------------------- #
+# 5. registration keys
+# --------------------------------------------------------------------------- #
+def frustum_along(p: np.ndarray, t: np.ndarray, h, r0, r1, back=0.0) -> mf.Manifold:
+    """Cone frustum from point p along unit vector t (horizontal)."""
+    c = mf.Manifold.cylinder(h + back, r0, r1, 32).translate([0, 0, -back])
+    z = np.array([0, 0, 1.0])
+    T = trimesh.geometry.align_vectors(z, t)
+    T[:3, 3] = p
+    return transform_manifold(c, T)
+
+
+def place_keys(cavity: mf.Manifold, shell, n, phi, H, s: Settings):
+    """Return list of (boundary_index, point, tangent) for key sites."""
+    sector = 360 / n
+    margin = KEY_MARGIN
+    sites = []
+    for j in range(n):
+        beta = phi + sector * (j + 0.5)
+        u = unit(beta)
+        ray = LineString([(0, 0), tuple(u[:2] * 1e4)])
+        outer = shell.intersection(ray)
+        r_out = max(Point(0, 0).distance(Point(c)) for c in np.asarray(outer.coords)) \
+            if not outer.is_empty else 0
+        r_out -= s.groove_depth
+        cands = []
+        for zf in (0.22, 0.4, 0.6, 0.78):
+            z = zf * H
+            sec = cs_to_shapely(cavity.slice(z))
+            r_cav = 0.0
+            if not sec.is_empty:
+                inter = sec.intersection(ray)
+                if not inter.is_empty:
+                    r_cav = max(Point(0, 0).distance(Point(c))
+                                for g in getattr(inter, "geoms", [inter])
+                                for c in np.asarray(g.coords))
+            lo = r_cav + s.key_d / 2 + margin
+            hi = r_out - s.key_d / 2 - margin
+            if hi >= lo:
+                cands.append((z, 0.5 * (lo + hi)))
+        if len(cands) >= 2:
+            cands = [cands[0], cands[-1]]
+        for z, r in cands:
+            p = u * r
+            p[2] = z
+            t = unit(beta + 90)          # points into piece j+1
+            sites.append((j, p, t))
+    return sites
+
+
+# --------------------------------------------------------------------------- #
+# 6. extras + export
+# --------------------------------------------------------------------------- #
+def wick_bar(shell, s: Settings) -> trimesh.Trimesh:
+    minx, miny, maxx, maxy = shell.bounds
+    L = max(maxx - minx, maxy - miny) + 10
+    w, th = 10.0, 3.0
+    bar = sbox(-L / 2, -w / 2, L / 2, w / 2)
+    # centre hole + slot from one edge so the wick can be clipped in sideways
+    slot = sbox(-s.wick_d / 2, 0, s.wick_d / 2, w / 2 + 1)
+    bar = bar.difference(slot).difference(Point(0, 0).buffer(s.wick_d / 2 + 0.2))
+    return to_trimesh(extrude(bar, 0, th))
+
+
+def print_orientation(piece: trimesh.Trimesh, pull_deg: float) -> trimesh.Trimesh:
+    """Outer face (normal = pull dir) on the bed: cavity then faces up and,
+    since the piece has no undercuts along its pull direction, needs no support."""
+    p = piece.copy()
+    d = unit(pull_deg)
+    T = trimesh.geometry.align_vectors(d, [0, 0, -1])
+    p.apply_transform(T)
+    p.apply_translation([-p.bounds[0, 0] - p.extents[0] / 2,
+                         -p.bounds[0, 1] - p.extents[1] / 2, -p.bounds[0, 2]])
+    return p
+
+
+def render_preview(pieces, pulls, model, out: Path, undercut_pts=None):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+
+    colors = ["#d9a066", "#7fb3d5", "#a9cf8f", "#c39bd3"]
+    fig = plt.figure(figsize=(12, 6))
+    ax = fig.add_subplot(121, projection="3d")
+    span = max(p.extents.max() for p in pieces)
+    for i, (p, a) in enumerate(zip(pieces, pulls)):
+        q = p.copy()
+        q.apply_translation(unit(a) * span * 0.35)
+        q = _decimate(q, 25000)
+        pc = Poly3DCollection(q.triangles, facecolors=_shade(q.face_normals, colors[i % 4]),
+                              edgecolor="none")
+        ax.add_collection3d(pc)
+    _equal_axes(ax, pieces, span * 0.5)
+    ax.set_title(f"{len(pieces)}-piece mold (exploded)")
+    ax.view_init(elev=28, azim=-60)
+
+    ax2 = fig.add_subplot(122, projection="3d")
+    t = _decimate(model, 25000).triangles
+    ax2.add_collection3d(Poly3DCollection(t, alpha=0.35, facecolor="#cccccc", edgecolor="none"))
+    ax2.computed_zorder = False
+    if undercut_pts is not None and len(undercut_pts):
+        u = undercut_pts
+        ax2.scatter(u[:, 0], u[:, 1], u[:, 2], s=3, c="red")
+    _equal_axes(ax2, [model], 0)
+    ax2.set_title("Model in mold orientation (red = undercut)")
+    ax2.view_init(elev=28, azim=-60)
+    plt.tight_layout()
+    fig.savefig(out, dpi=110)
+    plt.close(fig)
+
+
+def _decimate(m: trimesh.Trimesh, max_faces: int) -> trimesh.Trimesh:
+    if len(m.faces) <= max_faces:
+        return m
+    try:  # needs the optional fast_simplification package
+        return m.simplify_quadric_decimation(face_count=max_faces)
+    except Exception:
+        idx = np.random.default_rng(0).choice(len(m.faces), max_faces, replace=False)
+        return trimesh.Trimesh(m.vertices, m.faces[idx], process=False)
+
+
+def _shade(normals, hex_color):
+    import matplotlib.colors as mc
+    base = np.array(mc.to_rgb(hex_color))
+    light = np.array([-0.4, -0.6, 0.7]); light /= np.linalg.norm(light)
+    k = 0.35 + 0.65 * np.clip(normals @ light, 0, 1)
+    return np.clip(base[None, :] * k[:, None], 0, 1)
+
+
+def _equal_axes(ax, meshes, pad):
+    b = np.vstack([m.bounds for m in meshes])
+    lo, hi = b.min(0) - pad, b.max(0) + pad
+    c, r = (lo + hi) / 2, (hi - lo).max() / 2
+    ax.set_xlim(c[0] - r, c[0] + r); ax.set_ylim(c[1] - r, c[1] + r); ax.set_zlim(c[2] - r, c[2] + r)
+    ax.set_box_aspect((1, 1, 1))
+
+
+# --------------------------------------------------------------------------- #
+# main pipeline
+# --------------------------------------------------------------------------- #
+def make_mold(stl: Path, out: Path, s: Settings) -> Report:
+    out.mkdir(parents=True, exist_ok=True)
+    rep = Report(input=str(stl))
+
+    tm = load_model(stl, s, rep)
+    M_model = to_manifold(tm)
+
+    results = undercut_analysis(tm, s, rep)
+    n = choose_pieces(results, s, rep)
+    phi = results[n]["angle"]
+    rep.chosen_pieces, rep.split_angle_deg = n, phi
+    if s.pieces != "auto" and results[n]["undercut_fraction"] > s.undercut_tol:
+        rep.warnings.append(f"Forced {n} pieces still has "
+                            f"{100*results[n]['undercut_fraction']:.1f}% undercut area.")
+
+    H = float(tm.bounds[1, 2]) + s.reservoir
+    shell = shell_polygon(tm, n, phi, s)
+    block = extrude(shell, 0, H)
+    cavity = build_cavity(tm, M_model, H, s, rep)
+    mold = block - cavity
+    g = strap_grooves(shell, H, s)
+    if g is not None:
+        mold = mold - g
+
+    # split
+    sector = 360 / n
+    R = 10 * float(tm.scale) + 200
+    centres = [phi + sector * k for k in range(n)]
+    pieces = [mold ^ wedge(c, sector / 2, R, -1, H + 1) for c in centres]
+
+    # keys: male on piece j, female on piece j+1
+    sites = place_keys(cavity, shell, n, phi, H, s)
+    r0, r1 = s.key_d / 2, s.key_d / 2 - s.key_h * 0.6
+    for j, p, t in sites:
+        male = frustum_along(p, t, s.key_h, r0, r1, back=0.5)
+        female = frustum_along(p, t, s.key_h + s.clearance, r0 + s.clearance,
+                               r1 + s.clearance, back=0.5)
+        k = (j + 1) % n
+        pieces[j] = pieces[j] + male
+        pieces[k] = pieces[k] - female
+    rep.keys_placed = len(sites)
+    if len(sites) < n * 2:
+        rep.warnings.append(f"Only {len(sites)} registration keys fit (wanted {2*n}); "
+                            "increase --wall if alignment is loose.")
+
+    # export
+    tms = []
+    for i, (pc, c) in enumerate(zip(pieces, centres), 1):
+        if len(pc.decompose()) > 1:
+            rep.warnings.append(f"Piece {i} came out as several loose bodies: a parting "
+                                "plane cuts off part of a core or thin feature. Try --pieces "
+                                "with another count or re-orient the model.")
+        t = to_trimesh(pc)
+        tms.append(t)
+        f1 = out / f"piece_{i}_assembled.stl"
+        f2 = out / f"piece_{i}_print.stl"
+        t.export(f1)
+        print_orientation(t, c).export(f2)
+        rep.files += [f1.name, f2.name]
+
+    bar = wick_bar(shell, s)
+    bar.export(out / "wick_centering_bar.stl")
+    model_out = out / "model_in_mold_orientation.stl"
+    tm.export(model_out)
+    rep.files += ["wick_centering_bar.stl", model_out.name]
+
+    mold_tm = to_trimesh(mold)
+    rep.mold_dims_mm = [round(float(v), 1) for v in mold_tm.extents]
+    rep.mold_volume_cm3 = round(sum(p.volume() for p in pieces) / 1000, 1)
+
+    render_preview(tms, centres, tm, out / "preview.png",
+                   results[n]["undercut_points"])
+    rep.files.append("preview.png")
+    (out / "report.json").write_text(json.dumps(asdict(rep), indent=2))
+    return rep
+
+
+def parse_args(argv=None):
+    s = Settings()
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("stl", type=Path)
+    ap.add_argument("-o", "--out", type=Path, default=Path("mold_out"))
+    for f, v in asdict(s).items():
+        flag = "--" + f.replace("_", "-")
+        if f == "pieces":
+            ap.add_argument(flag, default=v, choices=["auto", "2", "3", "4"])
+        elif f == "orient":
+            ap.add_argument(flag, default=v, choices=["base-up", "as-is"])
+        elif f == "pour":
+            ap.add_argument(flag, default=v, choices=["auto", "open", "sprue"])
+        else:
+            ap.add_argument(flag, type=type(v), default=v)
+    a = ap.parse_args(argv)
+    s = Settings(**{k: getattr(a, k) for k in asdict(s)})
+    return a.stl, a.out, s
+
+
+def main(argv=None):
+    stl, out, s = parse_args(argv)
+    rep = make_mold(stl, out, s)
+    print(f"\nModel {rep.model_dims_mm} mm, {rep.model_volume_cm3} cm3 "
+          f"(~{rep.wax_grams_estimate} g wax)")
+    print("Undercut area by piece count:")
+    for k, v in rep.undercut_by_pieces.items():
+        print(f"  {k} pieces: {v['undercut_area_pct']:5.2f}%  (split angle {v['best_split_angle_deg']:.0f} deg)")
+    print(f"=> {rep.chosen_pieces}-piece mold, pour: {rep.pour_mode}, keys: {rep.keys_placed}, "
+          f"mold {rep.mold_dims_mm} mm, {rep.mold_volume_cm3} cm3 filament")
+    for w in rep.warnings:
+        print("WARNING:", w)
+    print(f"Files in {out}/: " + ", ".join(rep.files))
+    return rep
+
+
+if __name__ == "__main__":
+    main()

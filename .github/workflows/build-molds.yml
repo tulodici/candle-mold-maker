@@ -1,0 +1,56 @@
+# Builds candle molds for STLs pushed into models/ (or on demand).
+# Results: Actions run page > Artifacts "candle-molds" + summary table on the run page.
+name: Build candle molds
+
+on:
+  push:
+    paths: ["models/**", "candle_mold.py"]
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "One STL to build, e.g. models/my_candle.stl (empty = all)"
+        required: false
+        default: ""
+      extra_args:
+        description: "Extra options, e.g. --pieces 4 --wall 8"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          lfs: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - name: Install
+        run: |
+          pip install -q -r requirements.txt
+          pip install -q -r requirements-optional.txt || echo "optional speed-ups skipped"
+      - name: Build molds
+        env:
+          CI_PIPELINE_SOURCE: ${{ github.event_name == 'workflow_dispatch' && 'web' || 'push' }}
+          CI_COMMIT_BEFORE_SHA: ${{ github.event.before }}
+          CI_COMMIT_SHA: ${{ github.sha }}
+          MODEL: ${{ inputs.model }}
+          EXTRA_ARGS: ${{ inputs.extra_args }}
+        run: bash ci/build_molds.sh
+      - name: Summary
+        if: always()
+        run: |
+          if [ -f molds/SUMMARY.md ]; then
+            { echo "## Candle molds"; cat molds/SUMMARY.md; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: candle-molds
+          path: molds/
+          if-no-files-found: ignore
+          retention-days: 30

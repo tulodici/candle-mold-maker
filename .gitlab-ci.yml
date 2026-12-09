@@ -1,0 +1,49 @@
+# Candle mold generator pipeline
+#
+#  * Push an STL into models/            -> molds built for the new/changed STLs
+#  * Build > Pipelines > Run pipeline    -> rebuild (all models, or MODEL=models/x.stl)
+#  * Change candle_mold.py               -> self-test runs on the bundled test shapes
+#
+# Per-model options: put CLI flags in models/<name>.args, e.g.  --pieces 3 --wall 8
+# Results: job page > Artifacts (Download / Browse), kept for 30 days.
+
+stages: [test, build]
+
+variables:
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+  GIT_DEPTH: "0"          # full history so changed STLs can be detected
+  MODEL: ""               # set on a manual run to build just one file
+  EXTRA_ARGS: ""          # set on a manual run, e.g. "--pieces 4 --wall 8"
+
+default:
+  image: python:3.12-slim
+  cache:
+    key: pip-$CI_JOB_IMAGE
+    paths: [.cache/pip]
+  before_script:
+    - pip install -q -r requirements.txt
+    - pip install -q -r requirements-optional.txt || echo "optional speed-ups skipped"
+
+selftest:
+  stage: test
+  script:
+    - python ci/selftest.py
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "push" || $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: [candle_mold.py, make_test_models.py, ci/selftest.py, requirements.txt]
+    - if: $CI_PIPELINE_SOURCE == "web" && $MODEL == ""
+
+build_molds:
+  stage: build
+  script:
+    - bash ci/build_molds.sh
+  artifacts:
+    name: "molds-$CI_COMMIT_SHORT_SHA"
+    paths: [molds/]
+    expose_as: "Candle molds"
+    expire_in: 30 days
+    when: always
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api" || $CI_PIPELINE_SOURCE == "trigger"
+    - if: $CI_PIPELINE_SOURCE == "push" || $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: ["models/**/*", candle_mold.py]

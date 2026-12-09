@@ -1,0 +1,22 @@
+name: Self-test
+
+on:
+  push:
+    paths: ["candle_mold.py", "make_test_models.py", "ci/selftest.py", "requirements.txt"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  selftest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: |
+          pip install -q -r requirements.txt
+          pip install -q -r requirements-optional.txt || true
+      - run: python ci/selftest.py
