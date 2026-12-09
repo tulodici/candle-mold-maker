@@ -66,6 +66,17 @@ for name, (cfg, lim) in PLANES.items():
     if ov > 1e-3:
         errors.append(f"{name}: assembled pieces overlap by {ov:.3f} mm3 (tongue/groove clash?)")
 
+# TPU: ridges on every seam, including the sliding ones (4 radial pieces pull 45 deg off square)
+rep = make_mold(tmp / "models" / "holes_4.stl", tmp / "holes_4_tpu", Settings(material="tpu"))
+kinds = [x.get("kind") for x in rep.seals]
+print(f"{'holes_4 (TPU)':15s} -> seams {kinds}")
+if len(kinds) != 4 or any(k not in ("tongue", "low tongue") for k in kinds):
+    errors.append(f"holes_4 TPU: expected a ridge on all 4 seams, got {kinds}")
+asm = [to_manifold(trimesh.load(tmp / "holes_4_tpu" / f"piece_{i}_assembled.stl")) for i in range(1, 5)]
+ov = max((a ^ b).volume() for a, b in itertools.combinations(asm, 2))
+if ov > 1e-2:
+    errors.append(f"holes_4 TPU: pieces overlap by {ov:.3f} mm3")
+
 if errors:
     print("\nFAILED:\n  " + "\n  ".join(errors))
     sys.exit(1)

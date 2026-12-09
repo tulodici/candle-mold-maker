@@ -133,7 +133,10 @@ class Settings:
     floor: float = 5.0            # mold floor under the candle tip (mm)
     reservoir: float = 4.0        # extra height above candle base (mm)
     wick_d: float = 2.5           # wick channel diameter (mm)
+    material: str = "rigid"       # rigid (PLA/PETG) | tpu (TPU 95A: ridges on every seam, tighter fit)
     seal: str = "tongue"          # tongue (raised ridge + groove around the cavity) | pins | none
+    low_seal_height: float = 0.8  # TPU: ridge height on seams the pieces slide along (mm)
+    low_seal_width: float = 2.0   # TPU: ridge base width on those seams (mm)
     seal_width: float = 3.0       # tongue width at its base (mm)
     seal_height: float = 1.5      # tongue height (mm)
     seal_margin: float = 3.0      # distance from the cavity edge to the tongue (mm)
@@ -517,7 +520,15 @@ def _equal_axes(ax, meshes, pad):
 # main pipeline
 # --------------------------------------------------------------------------- #
 def make_mold(stl: Path, out: Path, s: Settings) -> Report:
+    if s.material == "tpu" and abs(s.clearance - 0.25) < 1e-9:
+        s.clearance = 0.15                 # TPU parts press together rather than slide
     rep = _make_mold(stl, out, s)
+    lows = [x for x in rep.seals if x.get("kind") == "low tongue"]
+    if lows:
+        rep.warnings.append(
+            "TPU: seams " + ", ".join(f"{a}-{b}" for a, b in (x["pieces"] for x in lows)) +
+            f" slide apart, so they have low {s.low_seal_height} mm beads. Flex those pieces "
+            "away from the seam as you pull them, so the bead can squeeze out of its groove.")
     if s.plate:
         W, Hp = (float(v) for v in s.plate.lower().split("x"))
         rep.plate = make_plate(out, (W, Hp))
@@ -572,7 +583,8 @@ def make_mold_radial(tm, M_model, results, out: Path, s: Settings, rep: Report) 
 
     # seams: tongue-and-groove where the pieces pull off square enough, else pins
     off_square = 90 - sector / 2                       # angle between pull and seam normal
-    if s.seal == "tongue" and off_square <= SEAL_RELEASE_DEG:
+    if s.seal == "tongue" and (off_square <= SEAL_RELEASE_DEG or s.material == "tpu"):
+        low = off_square > SEAL_RELEASE_DEG
         cav_t = to_trimesh(cavity)
 
         def r_out(beta):
@@ -600,8 +612,8 @@ def make_mold_radial(tm, M_model, results, out: Path, s: Settings, rep: Report) 
                 p_, q_, n_qp = b, a, n_ab
             else:
                 p_, q_, n_qp = a, b, -n_ab
-            L = tongue_seal(pieces, p_, q_, P, n_qp, cav_t, cavity, s)
-            rep.seals.append(dict(pieces=[q_ + 1, p_ + 1], kind="tongue" if L else "none",
+            L = tongue_seal(pieces, p_, q_, P, n_qp, cav_t, cavity, s, low=low)
+            rep.seals.append(dict(pieces=[q_ + 1, p_ + 1], kind=("low tongue" if low else "tongue") if L else "none",
                                   length_mm=round(L), pull_angle_deg=round(off_square)))
             sealed += bool(L)
         rep.keys_placed = sealed
@@ -821,7 +833,7 @@ def _areas(g):
     return MultiPolygon(parts) if parts else Polygon()
 
 
-def tongue_seal(pieces, p, q, face_pts, n_qp, wax_t, wax_m, s):
+def tongue_seal(pieces, p, q, face_pts, n_qp, wax_t, wax_m, s, low=False):
     """Raised tongue on piece q (around the cavity outline on the q|p face),
     matching groove in piece p (the piece that comes off first).
     face_pts: points on the shared face; n_qp: unit normal from q into p.
@@ -848,8 +860,12 @@ def tongue_seal(pieces, p, q, face_pts, n_qp, wax_t, wax_m, s):
             break
     if cav is None or cav.is_empty:
         return 0.0
-    m, w, h, c = s.seal_margin, s.seal_width, s.seal_height, s.clearance
-    steps, inset = 3, s.seal_height / 3        # 45 deg flanks: inset per step = step height
+    m, c = s.seal_margin, s.clearance
+    if low:   # TPU bead on a sliding seam: low and narrow, squeezes out as the piece flexes
+        w, h, steps = s.low_seal_width, s.low_seal_height, 2
+    else:
+        w, h, steps = s.seal_width, s.seal_height, 3
+    inset = h / steps                          # 45 deg flanks: inset per step = step height
     hl = h / steps
     tongue, groove = None, None
     length = 0.0
@@ -934,8 +950,10 @@ def make_mold_planes(tm, M_model, out: Path, s: Settings, rep: Report) -> Report
     if cells.violation > s.undercut_tol:
         rep.warnings.append(
             f"Best planar split still locks {100*cells.violation:.1f}% of the surface "
-            f"with {cells.K} pieces (see pieces_detail / demold check). Print in TPU, "
-            "allow more pieces (--max-pieces) or simplify the model there.")
+            f"with {cells.K} pieces (see pieces_detail / demold check). " +
+            ("In TPU, flex the pieces off those spots." if s.material == "tpu" else
+             "Print in TPU (--material tpu), allow more pieces (--max-pieces) or simplify "
+             "the model there."))
 
     # --- full-resolution mold body --------------------------------------------
     block = mf.Manifold.cube(list(bmax - bmin)).translate(list(bmin))
@@ -1004,7 +1022,10 @@ def make_mold_planes(tm, M_model, out: Path, s: Settings, rep: Report) -> Report
                            releases_cleanly=bool(w + pc <= CLEAN)))
     order = plan
     stuck = [d_["step"] for d_ in detail if not d_["releases_cleanly"]]
-    if stuck:
+    if stuck and s.material == "tpu":
+        rep.warnings.append("Demold simulation: piece(s) " + ", ".join(map(str, stuck)) +
+                            f" rub slightly (> {CLEAN} mm3 after 0.5 mm of rigid pull); TPU flexes past this.")
+    elif stuck:
         rep.warnings.append("Demold simulation: piece(s) " + ", ".join(map(str, stuck)) +
                             f" still rub/lock (> {CLEAN} mm3 overlap after 0.5 mm of pull). "
                             "Small values usually free with mold release and wax shrinkage; "
@@ -1030,9 +1051,11 @@ def make_mold_planes(tm, M_model, out: Path, s: Settings, rep: Report) -> Report
         face_pts = ifaces[(q_, p_)][0]
         num = {k: i + 1 for i, (k, _) in enumerate(order)}
         angle = math.degrees(math.acos(max(-1.0, min(1.0, float(pull[p_] @ n_qp)))))
-        if s.seal == "tongue" and angle <= SEAL_RELEASE_DEG:
-            L = tongue_seal(pieces, p_, q_, face_pts, n_qp, wax_an_t, cavity, s)
-            rep.seals.append(dict(pieces=[num[q_], num[p_]], kind="tongue" if L else "none",
+        low = angle > SEAL_RELEASE_DEG
+        if s.seal == "tongue" and (not low or s.material == "tpu"):
+            L = tongue_seal(pieces, p_, q_, face_pts, n_qp, wax_an_t, cavity, s, low=low)
+            kind = ("low tongue" if low else "tongue") if L else "none"
+            rep.seals.append(dict(pieces=[num[q_], num[p_]], kind=kind,
                                   length_mm=round(L), pull_angle_deg=round(angle)))
             if L:
                 keys += 1
@@ -1317,6 +1340,8 @@ def parse_args(argv=None):
             ap.add_argument(flag, default=v, choices=["auto"] + [str(n) for n in RADIAL_COUNTS])
         elif f == "orient":
             ap.add_argument(flag, default=v, choices=["base-up", "as-is"])
+        elif f == "material":
+            ap.add_argument(flag, default=v, choices=["rigid", "tpu"])
         elif f == "seal":
             ap.add_argument(flag, default=v, choices=["tongue", "pins", "none"])
         elif f == "tilt":
@@ -1335,12 +1360,14 @@ def parse_args(argv=None):
 
 
 def _seal_summary(rep):
-    t = [x for x in rep.seals if x.get("kind") == "tongue"]
+    t = [x for x in rep.seals if x.get("kind") in ("tongue", "low tongue")]
     pins = sum(x.get("count", 0) for x in rep.seals if x.get("kind") == "pins")
     none = [x for x in rep.seals if x.get("kind") == "none"]
     parts = []
     if t:
-        parts.append(f"{len(t)} tongue-and-groove ({sum(x['length_mm'] for x in t)} mm)")
+        nl = sum(1 for x in t if x["kind"] == "low tongue")
+        parts.append(f"{len(t)} tongue-and-groove ({sum(x['length_mm'] for x in t)} mm"
+                     + (f", {nl} low TPU beads" if nl else "") + ")")
     if pins:
         parts.append(f"{pins} pins")
     if none:

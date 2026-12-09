@@ -119,7 +119,13 @@ By default (`--seal tongue`), every seam where it can work gets a **tongue-and-g
 - **When it can't work:** a ridge only releases if the piece coming off pulls within ~40° of square to the seam. Where a piece *slides along* a seam as it comes off, a ridge would jam. Those seams get pins where possible, otherwise nothing, and the warning names them so you can seal them from outside (putty or tape).
   - The radial method seals 2- and 3-piece molds (pulls 0° and 30° off square). With 4 or more radial pieces it uses pins.
   - Examples: the cactus seals its 2 front/back seams (190 mm each); the 2 seams down the middle of the trunk stay open. The character head seals 4 of its 6 seams (295 mm).
-- `report.json` lists every seam under `seals`: which pieces, `tongue` / `pins` / `none`, length, and pull angle.
+- **TPU mode (`--material tpu`): a ridge on every seam.** For molds printed in TPU 95A:
+  - Seams that pull off square keep the full ridge.
+  - Sliding seams get a low, narrow bead instead (0.8 mm high, 2 mm wide: `--low-seal-height`, `--low-seal-width`). When you flex that piece away from the seam as you pull it, the bead squeezes out of its groove.
+  - Groove clearance drops to 0.15 mm, because TPU parts press together instead of sliding.
+  - The cactus gets ridges on all 4 seams (715 mm) and the character head on all 6 (509 mm). Flexing TPU also frees the small spots a rigid mold can't release.
+  - Print slowly (20–30 mm/s) with dry filament on a direct-drive extruder. Solid blocks stay fairly stiff, so peel the pieces rather than pull them straight off.
+- `report.json` lists every seam under `seals`: which pieces, `tongue` / `low tongue` / `pins` / `none`, length, and pull angle.
 - `--seal pins` uses the old registration cones; `--seal none` uses nothing.
 
 ## 4. Print settings
@@ -184,6 +190,8 @@ A small locked fraction (≲ 0.5%) is usually fine. Paraffin and soy shrink 5–
 | `--floor` | 5 | Floor thickness under the tip, mm |
 | `--reservoir` | 4 | Extra mold height above the candle base, mm |
 | `--wick-d` | 2.5 | Wick channel diameter, mm |
+| `--material` | rigid | `rigid` (PLA/PETG) or `tpu` (TPU 95A: ridges on every seam, low beads on sliding seams, 0.15 mm clearance) |
+| `--low-seal-height` / `--low-seal-width` | 0.8 / 2 | TPU: bead size on sliding seams, mm |
 | `--seal` | tongue | `tongue` (ridge and slot around the cavity), `pins`, `none` |
 | `--seal-width` / `--seal-height` | 3 / 1.5 | Tongue base width / height, mm |
 | `--seal-margin` / `--seal-edge` | 3 / 2.5 | Tongue distance from the cavity / from the edges of a seam, mm |
