@@ -128,6 +128,12 @@ By default (`--seal tongue`), every seam where it can work gets a **tongue-and-g
 - `report.json` lists every seam under `seals`: which pieces, `tongue` / `low tongue` / `pins` / `none`, length, and pull angle.
 - `--seal pins` uses the old registration cones; `--seal none` uses nothing.
 
+### Block size and trimming
+
+With tongue seals the walls (and the floor under the candle) are at least `seal margin + ridge width + clearance + edge band` thick: about 9 mm with the defaults. The ridge then runs as a full loop around the cavity on every seam, without being cut off where the candle comes close to the outside, and the pry notches fit in the outer band.
+
+To save material, every vertical edge of the block and the top rim get a **45° flat cut** (`--trim`, on by default), as deep as possible while staying a full wall thickness away from the cavity. The base stays square so the mold stands steady while you pour, and the middle of each side stays flat for clamps. The cut faces are flat too, so pieces still print lying flat; 45° faces need no support. Ridges are clipped to the trimmed block. Examples: the cactus mold uses 697 cm³ and the character head 491 cm³, against 730 and 619 cm³ for the old untrimmed 6 mm-wall blocks.
+
 ### Demolding aids: pry notches and air vents
 
 - **Pry notches.** Every seam gets small V-notches where it meets the outside of the block: two per seam, on the side faces, 4 mm wide, 2 mm deep into each piece and 14 mm long. Twist a flat screwdriver or putty knife in one to crack the pieces apart, so the force goes into the mold rather than the candle. They stop short of the seal ridges and stay at least 2 mm from the cavity. Size: `--pry-width`, `--pry-depth`, `--pry-length`; `--pry-depth 0` turns them off.
@@ -193,12 +199,13 @@ A small locked fraction (≲ 0.5%) is usually fine. Paraffin and soy shrink 5–
 | `--tilt-gain` | 0.5 | How many percentage points less locked area tilted planes must achieve to replace obvious ones (and at least 20% less) |
 | `--symmetry` | auto | Planes method: `auto` uses a mirror-symmetric split when the model is mirror-symmetric (95% of points within ~0.5 mm of their mirror image); `on` forces one; `off` uses free-form planes |
 | `--orient` | base-up | `base-up` flips a standing candle; `as-is` uses the STL orientation (pour face must be +Z) |
-| `--wall` | 6 | Min. wall around the cavity, mm |
+| `--wall` | 6 | Min. wall around the cavity, mm; raised automatically to ~9 with tongue seals |
 | `--floor` | 5 | Floor thickness under the tip, mm |
 | `--reservoir` | 4 | Extra mold height above the candle base, mm |
 | `--wick-d` | 2.5 | Wick channel diameter, mm |
 | `--material` | rigid | `rigid` (PLA/PETG) or `tpu` (TPU 95A: ridges on every seam, low beads on sliding seams, 0.15 mm clearance) |
 | `--low-seal-height` / `--low-seal-width` | 0.8 / 2 | TPU: bead size on sliding seams, mm |
+| `--trim` | on | 45° cuts off the block edges where material isn't needed (`--trim off` keeps a full box) |
 | `--vent-d` | 1.5 | Air vent diameter, mm; 0 = no vents |
 | `--pry-depth` / `--pry-width` / `--pry-length` | 2 / 4 / 14 | Pry notches on the seams, mm; depth 0 = none |
 | `--seal` | tongue | `tongue` (ridge and slot around the cavity), `pins`, `none` |

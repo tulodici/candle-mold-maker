@@ -145,6 +145,7 @@ class Settings:
     pry_depth: float = 2.0        # pry notch depth into each side of a seam (mm), 0 = none
     pry_width: float = 4.0        # pry notch width across the seam (mm)
     pry_length: float = 14.0      # pry notch length along the seam (mm)
+    trim: bool = True             # cut 45 deg flats off the block edges where material isn't needed
     key_d: float = 6.0            # registration cone base diameter (mm)
     key_h: float = 3.0            # registration cone height (mm)
     clearance: float = 0.25       # fit clearance for female keys (mm)
@@ -172,6 +173,8 @@ class Report:
     seals: list = field(default_factory=list)
     vents: list = field(default_factory=list)
     pry_notches: int = 0
+    trim_cuts: int = 0
+    wall_used_mm: float = 0.0
     mold_dims_mm: list = field(default_factory=list)
     mold_volume_cm3: float = 0.0
     warnings: list = field(default_factory=list)
@@ -528,6 +531,10 @@ def _equal_axes(ax, meshes, pad):
 def make_mold(stl: Path, out: Path, s: Settings) -> Report:
     if s.material == "tpu" and abs(s.clearance - 0.25) < 1e-9:
         s.clearance = 0.15                 # TPU parts press together rather than slide
+    if s.seal == "tongue":                 # room for the whole tongue loop + notches
+        need = seal_wall(s)
+        s.wall = max(s.wall, need)
+        s.floor = max(s.floor, need)
     rep = _make_mold(stl, out, s)
     lows = [x for x in rep.seals if x.get("kind") == "low tongue"]
     if lows:
@@ -576,6 +583,11 @@ def make_mold_radial(tm, M_model, results, out: Path, s: Settings, rep: Report) 
     shell = shell_polygon(tm, n, phi, s)
     block = extrude(shell, 0, H)
     cavity = build_cavity(tm, M_model, H, s, rep)
+    rep.wall_used_mm = round(s.wall, 2)
+    if s.trim:
+        cav_pts = trimesh.sample.sample_surface(to_trimesh(cavity), 60000, seed=2)[0]
+        block, shell, cuts = chamfer_block(block, shell, 0.0, H, cav_pts, s.wall)
+        rep.trim_cuts = len(cuts)
     mold = block - cavity
     g = strap_grooves(shell, H, s)
     if g is not None:
@@ -618,7 +630,7 @@ def make_mold_radial(tm, M_model, results, out: Path, s: Settings, rep: Report) 
                 p_, q_, n_qp = b, a, n_ab
             else:
                 p_, q_, n_qp = a, b, -n_ab
-            L = tongue_seal(pieces, p_, q_, P, n_qp, cav_t, cavity, s, low=low)
+            L = tongue_seal(pieces, p_, q_, P, n_qp, cav_t, cavity, s, low=low, block=block)
             rep.seals.append(dict(pieces=[q_ + 1, p_ + 1], kind=("low tongue" if low else "tongue") if L else "none",
                                   length_mm=round(L), pull_angle_deg=round(off_square)))
             sealed += bool(L)
@@ -785,7 +797,7 @@ def flat_print_orientation(t: trimesh.Trimesh, min_face_frac=0.03, cavity_tree=N
         T = trimesh.geometry.align_vectors(n, [0, 0, -1])
         q = t.copy(); q.apply_transform(T); q.apply_translation([0, 0, -q.bounds[0, 2]])
         zc = q.triangles_center[:, 2]
-        over = (q.face_normals[:, 2] < -0.707) & (zc > 0.3)
+        over = (q.face_normals[:, 2] < -0.74) & (zc > 0.3)
         over_a = float(q.area_faces[over].sum()) + 9 * float(q.area_faces[over & in_cav].sum())
         cav_a = float(q.area_faces[over & in_cav].sum())
         contact = float(q.area_faces[(q.face_normals[:, 2] < -0.999) & (zc < 0.05)].sum())
@@ -859,7 +871,7 @@ def _areas(g):
     return MultiPolygon(parts) if parts else Polygon()
 
 
-def tongue_seal(pieces, p, q, face_pts, n_qp, wax_t, wax_m, s, low=False):
+def tongue_seal(pieces, p, q, face_pts, n_qp, wax_t, wax_m, s, low=False, block=None):
     """Raised tongue on piece q (around the cavity outline on the q|p face),
     matching groove in piece p (the piece that comes off first).
     face_pts: points on the shared face; n_qp: unit normal from q into p.
@@ -915,6 +927,8 @@ def tongue_seal(pieces, p, q, face_pts, n_qp, wax_t, wax_m, s, low=False):
     if tongue is None:
         return 0.0
     tongue = transform_manifold(tongue, M) - wax_m          # never into the cavity
+    if block is not None:
+        tongue = tongue ^ block                              # never outside the (trimmed) block
     groove = transform_manifold(groove, M)
     pieces[q] = pieces[q] + tongue
     pieces[p] = pieces[p] - groove
@@ -1037,6 +1051,59 @@ def add_pry_notches(pieces, seams, outline, H, cav_tree, s, rep):
     return pieces
 
 
+# --------------------------------------------------------------------------- #
+# block sizing and trimming
+# --------------------------------------------------------------------------- #
+def seal_wall(s):
+    """Wall needed so the tongue loop fits all the way round: cavity gap + ridge +
+    clearance + edge band."""
+    return s.seal_margin + s.seal_width + s.clearance + s.seal_edge + 0.25
+
+
+def chamfer_block(block: mf.Manifold, outline, z0, z1, cav_pts, keep, min_cut=3.0):
+    """Cut a 45 deg flat off the edges of the extruded outline (vertical edges and
+    the top rim; the base stays full for standing), each as deep as it can go while staying `keep` mm away
+    from the cavity. Returns (block, footprint outline after the vertical cuts,
+    list of cut planes)."""
+    from shapely.geometry import Polygon as SPoly
+    ring = np.asarray(outline.exterior.coords)[:-1]
+    if not SPoly(ring).exterior.is_ccw:
+        ring = ring[::-1]
+    nE = len(ring)
+    edge_n = []
+    for i in range(nE):
+        d = ring[(i + 1) % nE] - ring[i]
+        nn = np.array([d[1], -d[0], 0.0]); edge_n.append(nn / np.linalg.norm(nn))
+    cuts = []
+
+    def try_cut(nrm, corner):
+        nrm = nrm / np.linalg.norm(nrm)
+        d_cut = float((cav_pts @ nrm).max()) + keep
+        d_corner = float(corner @ nrm)
+        if d_corner - d_cut > min_cut:
+            cuts.append((nrm, d_cut))
+
+    for i in range(nE):                       # vertical edge at vertex i (between edges i-1 and i)
+        nrm = edge_n[i - 1] + edge_n[i]
+        try_cut(nrm, np.r_[ring[i], 0.0])
+    for i in range(nE):                       # top and bottom rims of each side
+        mid = np.r_[(ring[i] + ring[(i + 1) % nE]) / 2, 0.0]
+        try_cut(edge_n[i] + np.array([0, 0, 1.0]), mid + [0, 0, z1])
+        # bottom rim stays square: the mold stands on that face while you pour
+    out = block
+    foot = outline
+    for nrm, d in cuts:
+        out = out.trim_by_plane(list(-nrm), -d)               # keep nrm.x <= d
+        if abs(nrm[2]) < 1e-9:                                 # vertical cut changes the footprint
+            from shapely.geometry import box as sbox_
+            R = 1e4
+            t = np.array([-nrm[1], nrm[0]])
+            c = nrm[:2] * d
+            hp = SPoly([c + t * R, c + t * R - nrm[:2] * R, c - t * R - nrm[:2] * R, c - t * R])
+            foot = foot.intersection(hp)
+    return out, foot, cuts
+
+
 def make_mold_planes(tm, M_model, out: Path, s: Settings, rep: Report) -> Report:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import parting
@@ -1089,8 +1156,13 @@ def make_mold_planes(tm, M_model, out: Path, s: Settings, rep: Report) -> Report
     # --- full-resolution mold body --------------------------------------------
     block = mf.Manifold.cube(list(bmax - bmin)).translate(list(bmin))
     cavity = build_cavity(tm, M_model, H, s, rep)
-    mold = block - cavity
     shell = sbox(bmin[0], bmin[1], bmax[0], bmax[1])
+    rep.wall_used_mm = round(s.wall, 2)
+    if s.trim:
+        cav_pts = trimesh.sample.sample_surface(to_trimesh(cavity), 60000, seed=2)[0]
+        block, shell, cuts = chamfer_block(block, shell, 0.0, H, cav_pts, s.wall)
+        rep.trim_cuts = len(cuts)
+    mold = block - cavity
     g = strap_grooves(shell, H, s)
     if g is not None:
         mold = mold - g
@@ -1184,7 +1256,7 @@ def make_mold_planes(tm, M_model, out: Path, s: Settings, rep: Report) -> Report
         angle = math.degrees(math.acos(max(-1.0, min(1.0, float(pull[p_] @ n_qp)))))
         low = angle > SEAL_RELEASE_DEG
         if s.seal == "tongue" and (not low or s.material == "tpu"):
-            L = tongue_seal(pieces, p_, q_, face_pts, n_qp, wax_an_t, cavity, s, low=low)
+            L = tongue_seal(pieces, p_, q_, face_pts, n_qp, wax_an_t, cavity, s, low=low, block=block)
             kind = ("low tongue" if low else "tongue") if L else "none"
             rep.seals.append(dict(pieces=[num[q_], num[p_]], kind=kind,
                                   length_mm=round(L), pull_angle_deg=round(angle)))
@@ -1491,6 +1563,10 @@ def parse_args(argv=None):
             ap.add_argument(flag, default=v, choices=["auto", "radial", "planes"])
         elif f == "pour":
             ap.add_argument(flag, default=v, choices=["auto", "open", "sprue"])
+        elif isinstance(v, bool):
+            ap.add_argument(flag, default=v, choices=[True, False],
+                            type=lambda x: str(x).lower() in ("1", "true", "on", "yes"),
+                            metavar="on|off")
         else:
             ap.add_argument(flag, type=type(v), default=v)
     a = ap.parse_args(argv)
