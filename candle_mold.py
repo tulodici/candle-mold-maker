@@ -669,6 +669,53 @@ def _bed_direction(t: trimesh.Trimesh, k, cells, dirs, d_pull):
     return best[1], best[0] > 0
 
 
+def flat_print_orientation(t: trimesh.Trimesh, min_face_frac=0.03, cavity_tree=None):
+    """Rest the piece on one of its flat faces. Among the planar faces (outer block
+    faces, parting faces), pick the one that leaves the least overhanging area
+    (faces steeper than 45 deg facing down, above the bed); ties -> larger contact.
+    Overhang inside the cavity (cavity_tree: KD-tree of wax-surface samples) counts
+    10x: supports there mark the candle. Returns (oriented copy, info dict)."""
+    in_cav = np.zeros(len(t.faces), bool)
+    if cavity_tree is not None:
+        d, _ = cavity_tree.query(t.triangles_center)
+        in_cav = d < 0.3
+    nrm, area = t.face_normals, t.area_faces
+    key = np.round(nrm, 3)
+    uniq, inv = np.unique(key, axis=0, return_inverse=True)
+    inv = inv.ravel()
+    areas = np.bincount(inv, weights=area)
+    cands = []
+    for u_i in np.argsort(-areas)[:16]:
+        if areas[u_i] < min_face_frac * area.sum():
+            break
+        n = uniq[u_i] / np.linalg.norm(uniq[u_i])
+        # the face must be on the outside of the piece: nothing below its plane
+        h = t.vertices @ n
+        on_face = inv == u_i
+        if h.max() - np.max(t.triangles_center[on_face] @ n) > 0.05:
+            continue
+        T = trimesh.geometry.align_vectors(n, [0, 0, -1])
+        q = t.copy(); q.apply_transform(T); q.apply_translation([0, 0, -q.bounds[0, 2]])
+        zc = q.triangles_center[:, 2]
+        over = (q.face_normals[:, 2] < -0.707) & (zc > 0.3)
+        over_a = float(q.area_faces[over].sum()) + 9 * float(q.area_faces[over & in_cav].sum())
+        cav_a = float(q.area_faces[over & in_cav].sum())
+        contact = float(q.area_faces[(q.face_normals[:, 2] < -0.999) & (zc < 0.05)].sum())
+        cands.append((over_a, contact, float(q.extents[2]), q, cav_a, float(q.area_faces[over].sum())))
+    if not cands:
+        return None, dict(flat_on_bed=False)
+    # within ~3 cm2 of the least overhang, take the most stable: low and broad
+    least = min(c[0] for c in cands)
+    ok = [c for c in cands if c[0] <= least + 300]
+    _, contact, hgt, q, cav_a, raw = min(ok, key=lambda c: c[2] / math.sqrt(max(c[1], 1.0)))
+    best = (None, q, dict(flat_on_bed=True, overhang_cm2=round(raw / 100, 1),
+                          cavity_overhang_cm2=round(cav_a / 100, 2),
+                          bed_contact_cm2=round(contact / 100, 1), height_mm=round(hgt, 1)))
+    q = best[1]
+    q.apply_translation([-q.bounds[0, 0] - q.extents[0] / 2, -q.bounds[0, 1] - q.extents[1] / 2, 0])
+    return q, best[2]
+
+
 def _key_sites(pts_face, nrm_ab, cells, a, b, cav_tree, bmin, bmax, s, margin):
     """Up to 2 key centres on the a|b face, away from cavity, edges and block faces."""
     r = s.key_d / 2 + s.clearance
@@ -857,13 +904,18 @@ def make_mold_planes(tm, M_model, out: Path, s: Settings, rep: Report) -> Report
             rep.warnings.append(f"Piece {i} is {nb} separate bodies (a parting plane cuts "
                                 "fully across a feature) - print them all; they share one pull direction.")
         t = to_trimesh(pc)
-        down, flat = _bed_direction(t, k, cells, dirs, dirs[j])
         detail[i - 1]["piece"] = i
-        detail[i - 1]["print_flat_on_bed"] = bool(flat)
         tms.append(t); downs.append(dirs[j])
         f1, f2 = out / f"piece_{i}_assembled.stl", out / f"piece_{i}_print.stl"
         t.export(f1)
-        print_orientation_vec(t, down).export(f2)
+        q, info = flat_print_orientation(t, cavity_tree=cav_tree)
+        if q is None:                                   # no usable flat face: cavity up
+            down, _ = _bed_direction(t, k, cells, dirs, dirs[j])
+            q = print_orientation_vec(t, down)
+        detail[i - 1]["print_flat_on_bed"] = bool(info["flat_on_bed"])
+        detail[i - 1]["print_overhang_cm2"] = info.get("overhang_cm2")
+        detail[i - 1]["print_cavity_overhang_cm2"] = info.get("cavity_overhang_cm2")
+        q.export(f2)
         rep.files += [f1.name, f2.name]
     rep.pieces_detail = detail
 
@@ -1133,7 +1185,8 @@ def main(argv=None):
     for dct in rep.pieces_detail:
         print(f"  piece {dct['piece']}: pull {dct['pull_dir']}, locked {dct['locked_area_pct']}%, "
               f"demold overlap wax {dct['wax_overlap_mm3_at_0_5mm']} mm3 / pieces "
-              f"{dct['piece_overlap_mm3_at_0_5mm']} mm3, flat on bed: {dct['print_flat_on_bed']}")
+              f"{dct['piece_overlap_mm3_at_0_5mm']} mm3, flat on bed: {dct['print_flat_on_bed']}, "
+              f"overhang {dct.get('print_overhang_cm2')} cm2 (cavity {dct.get('print_cavity_overhang_cm2')})")
     print(f"=> {rep.method}: {rep.chosen_pieces}-piece mold, pour: {rep.pour_mode}, keys: {rep.keys_placed}, "
           f"mold {rep.mold_dims_mm} mm, {rep.mold_volume_cm3} cm3 filament")
     for w in rep.warnings:
