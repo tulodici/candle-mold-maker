@@ -37,6 +37,10 @@ for name, want in EXPECTED.items():
     print(f"{name:15s} -> {rep.method} {rep.chosen_pieces} pieces, warnings: {len(rep.warnings)}")
     if rep.method != "radial" or rep.chosen_pieces != want:
         errors.append(f"{name}: expected radial {want} pieces, got {rep.method} {rep.chosen_pieces}")
+    tongues = sum(1 for x in rep.seals if x.get("kind") == "tongue")
+    want_t = {"pillar_dome": 1, "holes_3": 3}.get(name, 0)
+    if tongues < want_t:
+        errors.append(f"{name}: expected {want_t} tongue-and-groove seams, got {tongues}")
     asm = check_pieces(name, rep.chosen_pieces)
     ov = max((a ^ b).volume() for a, b in itertools.combinations(asm, 2))
     if ov > 1e-3:
@@ -57,7 +61,10 @@ for name, (cfg, lim) in PLANES.items():
         errors.append(f"{name}: {rep.chosen_pieces} pieces > {lim['max_pieces']}")
     if worst_w > lim["max_wax_mm3"] or worst_p > lim["max_piece_mm3"]:
         errors.append(f"{name}: demold overlap too large (wax {worst_w}, pieces {worst_p})")
-    check_pieces(name, rep.chosen_pieces)
+    asm = check_pieces(name, rep.chosen_pieces)
+    ov = max((a ^ b).volume() for a, b in itertools.combinations(asm, 2))
+    if ov > 1e-3:
+        errors.append(f"{name}: assembled pieces overlap by {ov:.3f} mm3 (tongue/groove clash?)")
 
 if errors:
     print("\nFAILED:\n  " + "\n  ".join(errors))

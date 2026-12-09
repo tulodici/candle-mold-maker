@@ -80,7 +80,8 @@ Some models can't be molded with vertical cuts around the wick, for example a fa
 2. **Direction cover.** It finds the smallest set of pull directions that frees every point. This is the lower bound on how many differently moving pieces the mold needs.
 3. **Plane tree.** It cuts the block into two with a plane, then cuts each side again where needed, like a mold maker would. Each cut is chosen from thousands of candidates, including planes through the wick axis, and then fine-tuned (tilt and offset). A cut is scored first by how many of the cover directions each side still needs, then by the surface left locked. A side becomes a piece as soon as one direction frees all of it.
 4. **Release cones and sweep test.** For every piece it records all directions that free it. A direction counts only if the piece's own surface releases, *and* the piece's material doesn't sweep through wax that belongs to other pieces.
-5. **Removal order.** Pieces come off one at a time. A piece may only move away from the plane that separates it from each piece still in place. Registration keys go only on faces where they don't block that order.
+5. **Seams.** See *Sealing the seams* below.
+6. **Removal order.** Pieces come off one at a time. A piece may only move away from the plane that separates it from each piece still in place. Registration keys go only on faces where they don't block that order.
 6. **Demold simulation.** On the actual pieces, it slides each one 0.5 mm along its pull direction, in order, and measures the overlap with the wax and with the remaining pieces (mm³). It tries the best few directions per piece and keeps the cleanest. The result is reported per piece.
 
 Outputs gain `parting_planes.png`, which shows the model coloured by piece, with the parting faces and pull arrows. They also gain `parting_planes.json`, with every plane and half-space plus each piece's pull direction, in case you want to rebuild the split in CAD. Each piece is exported for printing lying on a flat face inside its release cone where possible, so its cavity faces up.
@@ -109,6 +110,18 @@ Every layout's planes are fine-tuned on the visibility map. The best ones then g
 
 `--method auto` (the default) uses the radial split when one is clean within `--max-pieces`, and the planes method otherwise. You can force either with `--method radial` or `--method planes`. The plane search takes about 1–3 minutes.
 
+### Sealing the seams (tongue and groove)
+
+By default (`--seal tongue`), every seam where it can work gets a **tongue-and-groove seal around the cavity**. A raised ridge on one piece fits a matching slot in the other, following the outline of the cavity 3 mm out from its edge. Wax that creeps into the seam meets a wall instead of a straight path to the outside, and the ridge also lines the pieces up, so no pins are needed there.
+
+- **Profile:** a stepped ridge with 45° sides, 3 mm wide at its base and 1.5 mm high. The groove is 0.25 mm larger all round (`--clearance`). Size and position: `--seal-width`, `--seal-height`, `--seal-margin`, `--seal-edge`.
+- **Which piece gets which:** the ridge goes on the piece that comes off later; the slot goes in the piece that comes off first.
+- **When it can't work:** a ridge only releases if the piece coming off pulls within ~40° of square to the seam. Where a piece *slides along* a seam as it comes off, a ridge would jam. Those seams get pins where possible, otherwise nothing, and the warning names them so you can seal them from outside (putty or tape).
+  - The radial method seals 2- and 3-piece molds (pulls 0° and 30° off square). With 4 or more radial pieces it uses pins.
+  - Examples: the cactus seals its 2 front/back seams (190 mm each); the 2 seams down the middle of the trunk stay open. The character head seals 4 of its 6 seams (295 mm).
+- `report.json` lists every seam under `seals`: which pieces, `tongue` / `pins` / `none`, length, and pull angle.
+- `--seal pins` uses the old registration cones; `--seal none` uses nothing.
+
 ## 4. Print settings
 
 | Setting | Recommendation |
@@ -129,7 +142,7 @@ Every layout's planes are fine-tuned on the visibility map. The best ones then g
 ## 6. Cast
 
 1. Thread the wick through the floor hole. Seal the outside with mold putty, poster tack or a dab of hot glue.
-2. Close the mold so the wick lies in the half-channels. Strap it in the grooves with rubber bands or zip ties. Seal the outside of the parting lines with tape or putty if your wax runs very thin.
+2. Close the mold so the wick lies in the half-channels; the tongues snap into their grooves. Strap it in the strap grooves with rubber bands or zip ties. Seal from outside every seam the report lists as unsealed (putty or tape), and any seam at all if your wax runs very thin.
 3. Pull the wick taut and clip it into the **wick-centering bar** across the pour opening.
 4. Heat the wax (thermometer!). Typical pour temperatures:
 
@@ -171,7 +184,10 @@ A small locked fraction (≲ 0.5%) is usually fine. Paraffin and soy shrink 5–
 | `--floor` | 5 | Floor thickness under the tip, mm |
 | `--reservoir` | 4 | Extra mold height above the candle base, mm |
 | `--wick-d` | 2.5 | Wick channel diameter, mm |
-| `--key-d` / `--key-h` | 6 / 3 | Registration cone base diameter / height, mm |
+| `--seal` | tongue | `tongue` (ridge and slot around the cavity), `pins`, `none` |
+| `--seal-width` / `--seal-height` | 3 / 1.5 | Tongue base width / height, mm |
+| `--seal-margin` / `--seal-edge` | 3 / 2.5 | Tongue distance from the cavity / from the edges of a seam, mm |
+| `--key-d` / `--key-h` | 6 / 3 | Registration cone base diameter / height, mm (`--seal pins`) |
 | `--clearance` | 0.25 | Key fit clearance, mm (0.2 tight, 0.35 loose) |
 | `--groove-depth` / `--groove-w` | 1.5 / 6 | Strap grooves; depth 0 disables them |
 | `--plate` | 256x256 | Build plate for the all-pieces file, e.g. `220x220`, `250x210`; `""` skips it. If the pieces don't fit, you get a warning and a layout on a larger virtual bed (print in two batches) |

@@ -133,6 +133,11 @@ class Settings:
     floor: float = 5.0            # mold floor under the candle tip (mm)
     reservoir: float = 4.0        # extra height above candle base (mm)
     wick_d: float = 2.5           # wick channel diameter (mm)
+    seal: str = "tongue"          # tongue (raised ridge + groove around the cavity) | pins | none
+    seal_width: float = 3.0       # tongue width at its base (mm)
+    seal_height: float = 1.5      # tongue height (mm)
+    seal_margin: float = 3.0      # distance from the cavity edge to the tongue (mm)
+    seal_edge: float = 2.5        # keep the tongue this far from the edges of a parting face (mm)
     key_d: float = 6.0            # registration cone base diameter (mm)
     key_h: float = 3.0            # registration cone height (mm)
     clearance: float = 0.25       # fit clearance for female keys (mm)
@@ -157,6 +162,7 @@ class Report:
     split_angle_deg: float = 0.0
     pour_mode: str = ""
     keys_placed: int = 0
+    seals: list = field(default_factory=list)
     mold_dims_mm: list = field(default_factory=list)
     mold_volume_cm3: float = 0.0
     warnings: list = field(default_factory=list)
@@ -564,20 +570,60 @@ def make_mold_radial(tm, M_model, results, out: Path, s: Settings, rep: Report) 
     centres = [phi + sector * k for k in range(n)]
     pieces = [mold ^ wedge(c, sector / 2, R, -1, H + 1) for c in centres]
 
-    # keys: male on piece j, female on piece j+1
-    sites = place_keys(cavity, shell, n, phi, H, s)
-    r0, r1 = s.key_d / 2, s.key_d / 2 - s.key_h * 0.6
-    for j, p, t in sites:
-        male = frustum_along(p, t, s.key_h, r0, r1, back=0.5)
-        female = frustum_along(p, t, s.key_h + s.clearance, r0 + s.clearance,
-                               r1 + s.clearance, back=0.5)
-        k = (j + 1) % n
-        pieces[j] = pieces[j] + male
-        pieces[k] = pieces[k] - female
-    rep.keys_placed = len(sites)
-    if len(sites) < n * 2:
-        rep.warnings.append(f"Only {len(sites)} registration keys fit (wanted {2*n}); "
-                            "increase --wall if alignment is loose.")
+    # seams: tongue-and-groove where the pieces pull off square enough, else pins
+    off_square = 90 - sector / 2                       # angle between pull and seam normal
+    if s.seal == "tongue" and off_square <= SEAL_RELEASE_DEG:
+        cav_t = to_trimesh(cavity)
+
+        def r_out(beta):
+            u = unit(beta)[:2]
+            seg = shell.intersection(LineString([(0, 0), tuple(u * 1e4)]))
+            return max(Point(0, 0).distance(Point(c)) for c in np.asarray(seg.coords)) if not seg.is_empty else 0
+
+        zz = np.linspace(0, H, 60)
+        faces = []
+        if n == 2:                                     # one face: the whole plane through the axis
+            beta = phi + 90
+            rr = np.linspace(-r_out(beta + 180), r_out(beta), 80)
+            faces.append((0, 1, beta, rr))
+        else:
+            for j in range(n):
+                beta = phi + sector * (j + 0.5)
+                faces.append((j, (j + 1) % n, beta, np.linspace(0, r_out(beta), 60)))
+        sealed = 0
+        for a, b, beta, rr in faces:
+            u = unit(beta)
+            P = (rr[:, None, None] * u[None, None, :] + zz[None, :, None] * np.array([0, 0, 1.0])).reshape(-1, 3)
+            n_ab = unit(beta + 90)                     # from piece a into piece b
+            # piece that comes off first must pull within the release angle of the normal
+            if unit(centres[b]) @ n_ab >= unit(centres[a]) @ (-n_ab):
+                p_, q_, n_qp = b, a, n_ab
+            else:
+                p_, q_, n_qp = a, b, -n_ab
+            L = tongue_seal(pieces, p_, q_, P, n_qp, cav_t, cavity, s)
+            rep.seals.append(dict(pieces=[q_ + 1, p_ + 1], kind="tongue" if L else "none",
+                                  length_mm=round(L), pull_angle_deg=round(off_square)))
+            sealed += bool(L)
+        rep.keys_placed = sealed
+    elif s.seal != "none":
+        sites = place_keys(cavity, shell, n, phi, H, s)
+        r0, r1 = s.key_d / 2, s.key_d / 2 - s.key_h * 0.6
+        for j, p, t in sites:
+            male = frustum_along(p, t, s.key_h, r0, r1, back=0.5)
+            female = frustum_along(p, t, s.key_h + s.clearance, r0 + s.clearance,
+                                   r1 + s.clearance, back=0.5)
+            k = (j + 1) % n
+            pieces[j] = pieces[j] + male
+            pieces[k] = pieces[k] - female
+        rep.keys_placed = len(sites)
+        rep.seals.append(dict(kind="pins", count=len(sites)))
+        if s.seal == "tongue":
+            rep.warnings.append(f"With {n} radial pieces each piece pulls {off_square:.0f} deg off square "
+                                "to its seams, so a tongue would jam: pins used instead. Seal the "
+                                "seams from outside (putty or tape).")
+        if len(sites) < n * 2:
+            rep.warnings.append(f"Only {len(sites)} registration keys fit (wanted {2*n}); "
+                                "increase --wall if alignment is loose.")
 
     # export
     tms = []
@@ -749,6 +795,101 @@ def _key_sites(pts_face, nrm_ab, cells, a, b, cav_tree, bmin, bmax, s, margin):
     return [P[i], P[j]] if D[i, j] > 2 * need else [P[i]]
 
 
+# --------------------------------------------------------------------------- #
+# tongue-and-groove seal around the cavity on a parting face
+# --------------------------------------------------------------------------- #
+SEAL_RELEASE_DEG = 40.0     # stepped 45 deg flanks: the first piece off must move within this of the normal
+
+
+def _plane_frame(n, origin):
+    n = np.asarray(n, float) / np.linalg.norm(n)
+    t1 = np.cross(n, [0, 0, 1.0] if abs(n[2]) < 0.9 else [1.0, 0, 0]); t1 /= np.linalg.norm(t1)
+    t2 = np.cross(n, t1)
+    M = np.eye(4); M[:3, 0], M[:3, 1], M[:3, 2], M[:3, 3] = t1, t2, n, origin
+    return M                                   # local (u, v, w) -> world; w along n
+
+
+def _areas(g):
+    """Only the polygon parts of a shapely geometry (clipping can leave lines/points)."""
+    from shapely.geometry import MultiPolygon
+    if g.is_empty:
+        return g
+    if g.geom_type == "Polygon":
+        return g
+    parts = [x for x in getattr(g, "geoms", []) if x.geom_type == "Polygon" and x.area > 0.05]
+    parts += [y for x in getattr(g, "geoms", []) if x.geom_type == "MultiPolygon" for y in x.geoms]
+    return MultiPolygon(parts) if parts else Polygon()
+
+
+def tongue_seal(pieces, p, q, face_pts, n_qp, wax_t, wax_m, s):
+    """Raised tongue on piece q (around the cavity outline on the q|p face),
+    matching groove in piece p (the piece that comes off first).
+    face_pts: points on the shared face; n_qp: unit normal from q into p.
+    Returns the sealed length in mm (0 if nothing could be placed)."""
+    from shapely.geometry import MultiPoint
+    n = np.asarray(n_qp, float); n /= np.linalg.norm(n)
+    o = face_pts.mean(0); o = o - (o @ n - float(np.median(face_pts @ n))) * n
+    M = _plane_frame(n, o); Minv = np.linalg.inv(M)
+    uv = trimesh.transform_points(face_pts, Minv)[:, :2]
+    face = MultiPoint(uv).convex_hull.buffer(-s.seal_edge)
+    if face.is_empty or face.area < 1:
+        return 0.0
+    cav = None
+    for dz in (0.0, 0.013, -0.017, 0.031, -0.043):   # a plane exactly through mesh vertices
+        sec = wax_t.section(plane_origin=o + dz * n, plane_normal=n)   # can give open loops
+        if sec is None:
+            continue
+        try:
+            p2, _ = sec.to_2D(to_2D=Minv)
+            cav = unary_union(p2.polygons_full).buffer(0)
+        except Exception:
+            cav = None
+        if cav is not None and not cav.is_empty:
+            break
+    if cav is None or cav.is_empty:
+        return 0.0
+    m, w, h, c = s.seal_margin, s.seal_width, s.seal_height, s.clearance
+    steps, inset = 3, s.seal_height / 3        # 45 deg flanks: inset per step = step height
+    hl = h / steps
+    tongue, groove = None, None
+    length = 0.0
+    for k in range(steps):
+        lo_off, hi_off = m + k * inset, m + w - k * inset
+        if hi_off - lo_off < 0.4:
+            break
+        band = _areas(cav.buffer(hi_off, join_style=1).difference(cav.buffer(lo_off, join_style=1))
+                      .intersection(face))
+        gband = _areas(cav.buffer(hi_off + c, join_style=1).difference(cav.buffer(max(lo_off - c, 0.1), join_style=1))
+                       .intersection(face.buffer(c)))
+        if band.is_empty or band.area < 0.5:
+            break
+        if k == 0:
+            length = band.area / w
+        z0 = -0.5 if k == 0 else k * hl            # base step sinks into piece q
+        t = extrude(band, z0, (k + 1) * hl)
+        g = extrude(gband, -0.01 if k == 0 else k * hl, (k + 1) * hl + c)
+        tongue = t if tongue is None else tongue + t
+        groove = g if groove is None else groove + g
+    if tongue is None:
+        return 0.0
+    tongue = transform_manifold(tongue, M) - wax_m          # never into the cavity
+    groove = transform_manifold(groove, M)
+    pieces[q] = pieces[q] + tongue
+    pieces[p] = pieces[p] - groove
+    return float(length)
+
+
+def _pins(pieces, p, q, face_pts, n_qp, cells, cav_tree, bmin, bmax, s):
+    sites = _key_sites(face_pts, n_qp, cells, q, p, cav_tree, bmin, bmax, s, KEY_MARGIN)
+    r0 = s.key_d / 2
+    r1 = max(0.6, r0 - s.key_h)
+    for c in sites:
+        pieces[q] = pieces[q] + frustum_along(c, n_qp, s.key_h, r0, r1, back=0.5)
+        pieces[p] = pieces[p] - frustum_along(c, n_qp, s.key_h + s.clearance, r0 + s.clearance,
+                                              r1 + s.clearance, back=0.5)
+    return len(sites)
+
+
 def make_mold_planes(tm, M_model, out: Path, s: Settings, rep: Report) -> Report:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import parting
@@ -879,29 +1020,38 @@ def make_mold_planes(tm, M_model, out: Path, s: Settings, rep: Report) -> Report
     r1 = max(0.6, r0 - s.key_h)            # 45 deg flanks
     keys, skipped = 0, 0
     done = set()
+    unsealed = []
     for (a, b) in ifaces:
         if (b, a) in done:
             continue
         done.add((a, b))
         p_, q_ = (a, b) if pos[a] < pos[b] else (b, a)      # p_ comes off first
         n_qp = parting.separating_normal(cells, q_, p_)     # from q into p
-        if pull[p_] @ n_qp < cos_key:
-            skipped += 1
-            continue
-        sites = _key_sites(ifaces[(q_, p_)][0], n_qp, cells, q_, p_, cav_tree, bmin, bmax, s,
-                           KEY_MARGIN)
-        for c in sites:
-            male = frustum_along(c, n_qp, s.key_h, r0, r1, back=0.5)
-            female = frustum_along(c, n_qp, s.key_h + s.clearance, r0 + s.clearance,
-                                   r1 + s.clearance, back=0.5)
-            pieces[q_] = pieces[q_] + male
-            pieces[p_] = pieces[p_] - female
-            keys += 1
+        face_pts = ifaces[(q_, p_)][0]
+        num = {k: i + 1 for i, (k, _) in enumerate(order)}
+        angle = math.degrees(math.acos(max(-1.0, min(1.0, float(pull[p_] @ n_qp)))))
+        if s.seal == "tongue" and angle <= SEAL_RELEASE_DEG:
+            L = tongue_seal(pieces, p_, q_, face_pts, n_qp, wax_an_t, cavity, s)
+            rep.seals.append(dict(pieces=[num[q_], num[p_]], kind="tongue" if L else "none",
+                                  length_mm=round(L), pull_angle_deg=round(angle)))
+            if L:
+                keys += 1
+                continue
+        if s.seal != "none" and pull[p_] @ n_qp >= cos_key:
+            nk = _pins(pieces, p_, q_, face_pts, n_qp, cells, cav_tree, bmin, bmax, s)
+            if s.seal == "pins" or nk:
+                rep.seals.append(dict(pieces=[num[q_], num[p_]], kind="pins", count=nk,
+                                      pull_angle_deg=round(angle)))
+                keys += nk
+                continue
+        skipped += 1
+        unsealed.append(f"{num[q_]}-{num[p_]}")
+        rep.seals.append(dict(pieces=[num[q_], num[p_]], kind="none", pull_angle_deg=round(angle)))
     rep.keys_placed = keys
     if skipped:
-        rep.warnings.append(f"{skipped} parting face(s) have no registration keys because a "
-                            "key would block the removal order there - align those by hand "
-                            "and rely on the straps.")
+        rep.warnings.append(f"Seam(s) between pieces {', '.join(unsealed)} have no tongue or pins: "
+                            "those pieces slide along the seam when they come off, so a ridge would "
+                            "jam. Seal those seams from outside (putty or tape) and align by hand.")
 
     # --- export ------------------------------------------------------------------
     tms, downs = [], []
@@ -1167,6 +1317,8 @@ def parse_args(argv=None):
             ap.add_argument(flag, default=v, choices=["auto"] + [str(n) for n in RADIAL_COUNTS])
         elif f == "orient":
             ap.add_argument(flag, default=v, choices=["base-up", "as-is"])
+        elif f == "seal":
+            ap.add_argument(flag, default=v, choices=["tongue", "pins", "none"])
         elif f == "tilt":
             ap.add_argument(flag, default=v, choices=["auto", "on", "off"])
         elif f == "symmetry":
@@ -1180,6 +1332,20 @@ def parse_args(argv=None):
     a = ap.parse_args(argv)
     s = Settings(**{k: getattr(a, k) for k in asdict(s)})
     return a.stl, a.out, s
+
+
+def _seal_summary(rep):
+    t = [x for x in rep.seals if x.get("kind") == "tongue"]
+    pins = sum(x.get("count", 0) for x in rep.seals if x.get("kind") == "pins")
+    none = [x for x in rep.seals if x.get("kind") == "none"]
+    parts = []
+    if t:
+        parts.append(f"{len(t)} tongue-and-groove ({sum(x['length_mm'] for x in t)} mm)")
+    if pins:
+        parts.append(f"{pins} pins")
+    if none:
+        parts.append(f"{len(none)} unsealed")
+    return ", ".join(parts) or "none"
 
 
 def main(argv=None):
@@ -1196,7 +1362,8 @@ def main(argv=None):
               f"demold overlap wax {dct['wax_overlap_mm3_at_0_5mm']} mm3 / pieces "
               f"{dct['piece_overlap_mm3_at_0_5mm']} mm3, flat on bed: {dct['print_flat_on_bed']}, "
               f"overhang {dct.get('print_overhang_cm2')} cm2 (cavity {dct.get('print_cavity_overhang_cm2')})")
-    print(f"=> {rep.method}{' (' + rep.plane_tier + ' planes' + (', layout ' + rep.layout if rep.layout else '') + ')' if rep.plane_tier else ''}: {rep.chosen_pieces}-piece mold, pour: {rep.pour_mode}, keys: {rep.keys_placed}, "
+    print(f"=> {rep.method}{' (' + rep.plane_tier + ' planes' + (', layout ' + rep.layout if rep.layout else '') + ')' if rep.plane_tier else ''}: {rep.chosen_pieces}-piece mold, pour: {rep.pour_mode}, "
+          f"seams: {_seal_summary(rep)}, "
           f"mold {rep.mold_dims_mm} mm, {rep.mold_volume_cm3} cm3 filament")
     for w in rep.warnings:
         print("WARNING:", w)
