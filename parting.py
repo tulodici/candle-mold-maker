@@ -441,7 +441,7 @@ def demold_order(cells: Cells, dirs, ifaces):
 
 
 def solve(mesh_an: trimesh.Trimesh, bmin, bmax, k_max=6, samples=5000,
-          n_half_dirs=200, tol=0.002, seed=1, log=print):
+          n_half_dirs=200, tol=0.002, seed=1, log=print, symmetry=None):
     """Full search. Returns (best Cells, demold order, table of tried options)."""
     pts, fidx = trimesh.sample.sample_surface(mesh_an, samples, seed=seed)
     nrm = mesh_an.face_normals[fidx]
@@ -458,6 +458,38 @@ def solve(mesh_an: trimesh.Trimesh, bmin, bmax, k_max=6, samples=5000,
             "(enclosed pockets) - no rigid mold can free it")
     tol_pts = int(tol * len(pts))
     table, results = [], {}
+
+    if symmetry is not None:
+        res = symmetric_cells(pts, V, dirs, symmetry, k_max=k_max, log=log)
+        best = None
+        for viol, k, kind, splits, paths, jd in res[:12]:
+            cells = cells_from_layout(splits, paths, jd, dirs)
+            cells.labels = cells.assign(pts)
+            release_cones(cells, pts, nrm, H, V, dirs, bmin, bmax, tol_pts)
+            ifs = interfaces(cells, bmin, bmax)
+            order = demold_order(cells, dirs, ifs)
+            rank = (round(cells.violation, 3) + (0 if order else 1), cells.K)
+            table.append(dict(layout=kind, pieces=cells.K, locked_pct=round(100 * cells.violation, 2),
+                              demold_order=order is not None))
+            if best is None or rank < best[0]:
+                best = (rank, cells, order, ifs, kind)
+        _, cells, order, ifs, kind = best
+        log(f"  chosen symmetric layout {kind}: {cells.K} pieces, locked {100*cells.violation:.2f}%")
+        cells.layout = kind
+        # mirror partner of each piece (for mirrored pull directions)
+        ns_, os__ = symmetry
+        Mref = np.eye(3) - 2 * np.outer(ns_, ns_)
+        cents = [pts[cells.labels == k].mean(0) if (cells.labels == k).any() else np.zeros(3)
+                 for k in range(cells.K)]
+        cells.mirror = {}
+        for k in range(cells.K):
+            mc = Mref @ cents[k] + 2 * os__ * ns_
+            q = int(np.argmin([np.linalg.norm(mc - c) for c in cents]))
+            if q != k and np.linalg.norm(mc - cents[q]) < 0.2 * np.linalg.norm(bmax - bmin):
+                cells.mirror[k] = q
+        cells.mirror_dir = np.argmax(dirs @ (dirs @ Mref).T, axis=1)
+        cells.samples = (pts, nrm, V, H, dirs)
+        return cells, order, ifs, table
 
     covers = {}
     for kc in range(2, k_max + 1):
@@ -507,3 +539,242 @@ def solve(mesh_an: trimesh.Trimesh, bmin, bmax, k_max=6, samples=5000,
     _, cells, order, ifs = best
     cells.samples = (pts, nrm, V, H, dirs)
     return cells, order, ifs, table
+
+
+# --------------------------------------------------------------------------- #
+# symmetric splits (<= 4 pieces)
+# --------------------------------------------------------------------------- #
+def find_mirror_plane(mesh: trimesh.Trimesh, samples=60000, seed=0):
+    """Best vertical mirror plane n.x = o (n horizontal). Returns (n, o, mean_dev, p95_dev)."""
+    P, _ = trimesh.sample.sample_surface(mesh, samples, seed=seed)
+    tree = cKDTree(P)
+    Q = P[:: max(1, samples // 2500)]
+
+    def dev(a, o):
+        n = np.array([math.cos(a), math.sin(a), 0.0])
+        R = Q - 2 * (Q @ n - o)[:, None] * n
+        d, _ = tree.query(R)
+        return d.mean(), np.percentile(d, 95), n
+
+    best = min(((dev(a, 0.0)[0], a, 0.0) for a in np.radians(np.arange(0, 180, 1.0))))
+    _, a0, o0 = best
+    span = float(np.ptp(P, 0).max())
+    for da, do in ((np.radians(1.0), span / 50), (np.radians(0.2), span / 250)):
+        cand = [(dev(a, o)[0], a, o) for a in a0 + da * np.arange(-5, 6)
+                for o in o0 + do * np.arange(-5, 6)]
+        _, a0, o0 = min(cand)
+    m, p95, n = dev(a0, o0)
+    return n, float(o0), float(m), float(p95)
+
+
+def mirror_plane_of(n, o, ns, os_):
+    """Mirror image of plane n.x = o in the plane ns.x = os_ (sides preserved)."""
+    M = np.eye(3) - 2 * np.outer(ns, ns)
+    return M @ n, o - 2 * os_ * float(n @ ns)
+
+
+def cells_from_layout(splits, paths, dirs_idx, dirs):
+    G, C = [], []
+    for path in paths:
+        g, c = [], []
+        for i, sg in path:
+            n, o = splits[i]
+            g.append(n * sg); c.append(-o * sg)
+        G.append(np.array(g).reshape(-1, 3)); C.append(np.array(c))
+    return Cells(G=G, C=C, dirs=dirs[dirs_idx].copy(), splits=[(np.asarray(n), float(o)) for n, o in splits],
+                 paths=paths)
+
+
+def symmetric_cells(pts, V, dirs, sym, k_max=4, n_ang=90, n_off=36, log=print):
+    """Search mirror-symmetric layouts with <= k_max pieces on the visibility map.
+
+    Layouts (S = mirror plane, P = plane symmetric about S, i.e. normal in S):
+      A  S                       -> left | right                      (2)
+      B  P, then S on one side   -> centre | left | right             (3)
+      D  P, then S on both sides -> 2 mirrored pairs                  (4)
+      C  S, then Q / mirror(Q)   -> 2 mirrored pairs, any Q           (4)
+      F  P1, P2, then S          -> centre | centre | left | right    (4)
+    Grid search, then local refinement of every layout's planes. Mirrored
+    pieces get mirrored pull directions."""
+    ns, os_ = sym
+    U = (~V).astype(np.float32)
+    N, Mdir = U.shape
+    Mref = np.eye(3) - 2 * np.outer(ns, ns)
+    mir = np.argmax(dirs @ (dirs @ Mref).T, axis=1)
+    left = pts @ ns - os_ > 0
+    e1 = np.array([0, 0, 1.0]); e2 = np.cross(ns, e1)
+    L = left[:, None]; R = ~left[:, None]
+
+    def G(masks):
+        return U.T @ masks.astype(np.float32)
+
+    def single(m):
+        g = G(m); j = g.argmin(0); return g[j, np.arange(g.shape[1])], j
+
+    def pair(mL, mR):
+        g = G(mL) + G(mR)[mir, :]; j = g.argmin(0); return g[j, np.arange(g.shape[1])], j
+
+    def symn(a):
+        a = np.atleast_1d(a)
+        return np.cos(a)[:, None] * e1 + np.sin(a)[:, None] * e2
+
+    def above(n, o):
+        return (pts @ np.atleast_2d(n).T) > np.atleast_1d(o)[None, :]
+
+    # ---- layout evaluators: arrays of parameters -> (locked count, pieces) ----
+    def ev_B(a, o, side):
+        cen = above(symn(a), o)
+        cen = cen if side > 0 else ~cen
+        vc, jc = single(cen); vp, jp = pair(~cen & L, ~cen & R)
+        n = symn(a)
+        planes = lambda c: [(n[c] * side, o[c] * side), (ns, os_)]
+        return vc + vp, lambda c: ("B", planes(c), [[(0, 1)], [(0, -1), (1, 1)], [(0, -1), (1, -1)]],
+                                   [int(jc[c]), int(jp[c]), int(mir[jp[c]])])
+
+    def ev_D(a, o):
+        up = above(symn(a), o)
+        v1, j1 = pair(up & L, up & R); v2, j2 = pair(~up & L, ~up & R)
+        n = symn(a)
+        return v1 + v2, lambda c: ("D", [(n[c], o[c]), (ns, os_)],
+                                   [[(0, 1), (1, 1)], [(0, 1), (1, -1)], [(0, -1), (1, 1)], [(0, -1), (1, -1)]],
+                                   [int(j1[c]), int(mir[j1[c]]), int(j2[c]), int(mir[j2[c]])])
+
+    def ev_C(n, o):
+        n = np.atleast_2d(n); o = np.atleast_1d(o)
+        nm = n @ Mref.T; om = o - 2 * os_ * (n @ ns)
+        inL = above(n, o) & L; inR = above(nm, om) & R
+        v1, j1 = pair(inL, inR); v2, j2 = pair(L & ~inL, R & ~inR)
+        return v1 + v2, lambda c: ("C", [(ns, os_), (n[c], o[c]), (nm[c], om[c])],
+                                   [[(0, 1), (1, 1)], [(0, 1), (1, -1)], [(0, -1), (2, 1)], [(0, -1), (2, -1)]],
+                                   [int(j1[c]), int(j2[c]), int(mir[j1[c]]), int(mir[j2[c]])])
+
+    def ev_F(a1, o1, a2, o2):
+        c1 = above(symn(a1), o1); rest = ~c1
+        in2 = above(symn(a2), o2) & rest; c2 = rest & ~in2
+        v1, j1 = single(c1); v2, j2 = single(c2); vp, jp = pair(in2 & L, in2 & R)
+        n1, n2 = symn(a1), symn(a2)
+        return v1 + v2 + vp, lambda c: ("F", [(n1[c], o1[c]), (n2[c], o2[c]), (ns, os_)],
+                                        [[(0, 1)], [(0, -1), (1, -1)], [(0, -1), (1, 1), (2, 1)],
+                                         [(0, -1), (1, 1), (2, -1)]],
+                                        [int(j1[c]), int(j2[c]), int(jp[c]), int(mir[jp[c]])])
+
+    def ev_G(a1, o1, a2, o2, side):
+        """P1 splits front/back; one side cut by P2 into two centre pieces,
+        the other side split by S into a mirrored pair."""
+        sideA = above(symn(a1), o1)
+        sideA = sideA if side > 0 else ~sideA
+        up = above(symn(a2), o2)
+        c1 = sideA & up; c2 = sideA & ~up; rest = ~sideA
+        v1, j1 = single(c1); v2, j2 = single(c2); vp, jp = pair(rest & L, rest & R)
+        n1, n2 = symn(a1), symn(a2)
+        return v1 + v2 + vp, lambda c: ("G", [(n1[c] * side, o1[c] * side), (n2[c], o2[c]), (ns, os_)],
+                                        [[(0, 1), (1, 1)], [(0, 1), (1, -1)], [(0, -1), (2, 1)],
+                                         [(0, -1), (2, -1)]],
+                                        [int(j1[c]), int(j2[c]), int(jp[c]), int(mir[jp[c]])])
+
+    span = float(np.ptp(pts, 0).max())
+    angs = np.linspace(0, np.pi, n_ang, endpoint=False)
+    qs = np.linspace(0.05, 0.95, n_off)
+
+    def grid_sym():
+        n = symn(angs); pr = pts @ n.T
+        offs = np.quantile(pr, qs, axis=0)
+        return np.tile(angs, len(qs)), offs.reshape(-1)
+
+    def refine(ev, params, kinds, iters=10):
+        """Coordinate search; kinds per param: 'a' angle, 'o' offset, 'n' normal (3-vector)."""
+        params = [np.array(p, dtype=float) for p in params]
+        step = {"a": np.radians(4), "o": span / 60, "n": 0.15}
+        best_v, _ = ev(*[np.atleast_1d(p) if p.ndim == 0 else p[None, :] if k == "n" else np.atleast_1d(p)
+                         for p, k in zip(params, kinds)])
+        best_v = float(best_v[0])
+        for _ in range(iters):
+            improved = False
+            for i, k in enumerate(kinds):
+                cands = []
+                if k == "n":
+                    n = params[i]
+                    t1 = np.cross(n, [0, 0, 1.0] if abs(n[2]) < 0.9 else [1.0, 0, 0]); t1 /= np.linalg.norm(t1)
+                    t2 = np.cross(n, t1)
+                    for a in (-1, 0, 1):
+                        for b in (-1, 0, 1):
+                            if a or b:
+                                v = n + step["n"] * (a * t1 + b * t2); cands.append(v / np.linalg.norm(v))
+                else:
+                    cands = [params[i] + step[k] * d for d in (-3, -2, -1, 1, 2, 3)]
+                batch = []
+                for c in cands:
+                    pp = [p.copy() for p in params]; pp[i] = np.array(c, dtype=float); batch.append(pp)
+                args = []
+                for j, kk in enumerate(kinds):
+                    col = [b[j] for b in batch]
+                    args.append(np.array(col) if kk == "n" else np.array(col, dtype=float))
+                v, _ = ev(*args)
+                c = int(np.argmin(v))
+                if v[c] < best_v:
+                    best_v = float(v[c]); params = batch[c]; improved = True
+            if not improved:
+                step = {k: v / 2 for k, v in step.items()}
+        args = [p[None, :] if k == "n" else np.atleast_1d(p) for p, k in zip(params, kinds)]
+        v, mk = ev(*args)
+        return float(v[0]), mk(0)
+
+    results = []
+
+    def add(v, layout):
+        kind, splits, paths, jd = layout
+        results.append((float(v), len(paths), kind, splits, paths, jd))
+
+    # A
+    v, j = pair(L, R)
+    add(v[0], ("A", [(ns, os_)], [[(0, 1)], [(0, -1)]], [int(j[0]), int(mir[j[0]])]))
+
+    ga, go = grid_sym()
+    top_B = []
+    for side in (+1, -1):
+        v, mk = ev_B(ga, go, side)
+        for c in np.argsort(v)[:3]:
+            vr, lay = refine(lambda a, o: ev_B(a, o, side), [ga[c], go[c]], "ao")
+            add(vr, lay); top_B.append((vr, side, lay))
+    if k_max >= 4:
+        v, mk = ev_D(ga, go)
+        for c in np.argsort(v)[:3]:
+            add(*refine(ev_D, [ga[c], go[c]], "ao"))
+        nQ = sphere_dirs(75)[:75]
+        offs = np.quantile(pts[left] @ nQ.T, qs, axis=0)
+        nQa = np.tile(nQ, (len(qs), 1)); oQa = offs.reshape(-1)
+        v, mk = ev_C(nQa, oQa)
+        for c in np.argsort(v)[:3]:
+            add(*refine(ev_C, [nQa[c], oQa[c]], "no"))
+        # F: start from the best B centre pieces, add a second centre piece
+        for vb, side, lay in sorted(top_B, key=lambda t: t[0])[:3]:
+            n1, o1 = lay[1][0]
+            a1 = math.atan2(float(n1 @ e2), float(n1 @ e1)); o1 = float(o1)
+            rest = ~((pts @ n1) > o1)
+            n = symn(angs); pr = (pts[rest] @ n.T)
+            offs = np.quantile(pr, qs, axis=0)
+            a2s, o2s = np.tile(angs, len(qs)), offs.reshape(-1)
+            v, mk = ev_F(np.full(len(a2s), a1), np.full(len(a2s), o1), a2s, o2s)
+            for c in np.argsort(v)[:2]:
+                add(*refine(ev_F, [a1, o1, a2s[c], o2s[c]], "aoao"))
+
+        # G: best B cuts as front/back plane, then a second cut on the centre side
+        for vb, side, lay in sorted(top_B, key=lambda t: t[0])[:4]:
+            n1, o1 = lay[1][0]
+            n1 = n1 * side; o1 = o1 * side                      # undo the side flip
+            a1 = math.atan2(float(n1 @ e2), float(n1 @ e1)); o1 = float(o1)
+            sideA = (pts @ n1 > o1) if side > 0 else ~(pts @ n1 > o1)
+            n = symn(angs); pr = pts[sideA] @ n.T
+            offs = np.quantile(pr, qs, axis=0)
+            a2s, o2s = np.tile(angs, len(qs)), offs.reshape(-1)
+            evg = lambda A1, O1, A2, O2, sd=side: ev_G(A1, O1, A2, O2, sd)
+            v, mk = evg(np.full(len(a2s), a1), np.full(len(a2s), o1), a2s, o2s)
+            for c in np.argsort(v)[:2]:
+                add(*refine(evg, [a1, o1, a2s[c], o2s[c]], "aoao"))
+
+    results.sort(key=lambda r: (r[0], r[1]))
+    for kind in "ABDCFG":
+        rs = [r for r in results if r[2] == kind]
+        if rs:
+            log(f"  symmetric layout {kind} ({rs[0][1]} pieces): best locked {100*rs[0][0]/N:.2f}%")
+    return results

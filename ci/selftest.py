@@ -13,7 +13,10 @@ from candle_mold import Settings, make_mold, to_manifold  # noqa: E402
 # radial method (simple shapes): expected piece counts
 EXPECTED = {"pillar_dome": 2, "holes_3": 3, "holes_4": 4, "holes_6": 6, "twisted_flutes": 4}
 # planes method: no radial split works; must find planes with a clean removal order
-PLANES = {"hooded_head": dict(max_wax_mm3=3.0, max_piece_mm3=0.5)}
+PLANES = {  # name: (settings, limits)
+    "hooded_head": (dict(symmetry="off", max_pieces=8), dict(max_wax_mm3=3.0, max_piece_mm3=0.5)),
+    "hooded_head_sym4": (dict(), dict(max_wax_mm3=25.0, max_piece_mm3=0.5, symmetric=True, max_pieces=4)),
+}
 
 tmp = Path(tempfile.mkdtemp())
 subprocess.run([sys.executable, "make_test_models.py", str(tmp / "models")], check=True,
@@ -30,7 +33,7 @@ def check_pieces(name, n):
 
 
 for name, want in EXPECTED.items():
-    rep = make_mold(tmp / "models" / f"{name}.stl", tmp / name, Settings())
+    rep = make_mold(tmp / "models" / f"{name}.stl", tmp / name, Settings(max_pieces=max(4, want)))
     print(f"{name:15s} -> {rep.method} {rep.chosen_pieces} pieces, warnings: {len(rep.warnings)}")
     if rep.method != "radial" or rep.chosen_pieces != want:
         errors.append(f"{name}: expected radial {want} pieces, got {rep.method} {rep.chosen_pieces}")
@@ -39,14 +42,19 @@ for name, want in EXPECTED.items():
     if ov > 1e-3:
         errors.append(f"{name}: pieces overlap by {ov:.3f} mm3")
 
-for name, lim in PLANES.items():
-    rep = make_mold(tmp / "models" / f"{name}.stl", tmp / name, Settings())
+for name, (cfg, lim) in PLANES.items():
+    src = name.replace("_sym4", "")
+    rep = make_mold(tmp / "models" / f"{src}.stl", tmp / name, Settings(**cfg))
     worst_w = max(d["wax_overlap_mm3_at_0_5mm"] for d in rep.pieces_detail)
     worst_p = max(d["piece_overlap_mm3_at_0_5mm"] for d in rep.pieces_detail)
     print(f"{name:15s} -> {rep.method} {rep.chosen_pieces} pieces, demold overlap "
           f"wax {worst_w} / pieces {worst_p} mm3")
     if rep.method != "planes":
         errors.append(f"{name}: expected the planes method")
+    if lim.get("symmetric") and not rep.symmetry:
+        errors.append(f"{name}: expected a mirror-symmetric split")
+    if rep.chosen_pieces > lim.get("max_pieces", 99):
+        errors.append(f"{name}: {rep.chosen_pieces} pieces > {lim['max_pieces']}")
     if worst_w > lim["max_wax_mm3"] or worst_p > lim["max_piece_mm3"]:
         errors.append(f"{name}: demold overlap too large (wax {worst_w}, pieces {worst_p})")
     check_pieces(name, rep.chosen_pieces)

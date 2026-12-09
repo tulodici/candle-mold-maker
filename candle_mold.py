@@ -123,7 +123,8 @@ def unit(a_deg: float) -> np.ndarray:
 class Settings:
     method: str = "auto"          # auto | radial | planes
     pieces: str = "auto"          # auto | 2..6   (radial method)
-    max_pieces: int = 8           # upper limit for the planes method
+    max_pieces: int = 4           # upper limit on pieces (both methods)
+    symmetry: str = "auto"        # auto | on | off  (planes method: mirror-symmetric split)
     orient: str = "base-up"       # base-up | as-is
     wall: float = 6.0             # min wall around the cavity (mm)
     floor: float = 5.0            # mold floor under the candle tip (mm)
@@ -157,6 +158,7 @@ class Report:
     mold_volume_cm3: float = 0.0
     warnings: list = field(default_factory=list)
     method: str = ""
+    symmetry: dict = field(default_factory=dict)
     pieces_detail: list = field(default_factory=list)
     plane_search: list = field(default_factory=list)
     files: list = field(default_factory=list)
@@ -262,10 +264,11 @@ def undercut_analysis(tm: trimesh.Trimesh, s: Settings, rep: Report):
 def choose_pieces(results, s: Settings, rep: Report) -> int:
     if s.pieces != "auto":
         return int(s.pieces)
-    for n in RADIAL_COUNTS:
+    allowed = [n for n in RADIAL_COUNTS if n <= s.max_pieces] or [2]
+    for n in allowed:
         if results[n]["undercut_fraction"] <= s.undercut_tol:
             return n
-    best = min(RADIAL_COUNTS, key=lambda n: (results[n]["undercut_fraction"], n))
+    best = min(allowed, key=lambda n: (results[n]["undercut_fraction"], n))
     rep.warnings.append(
         f"No rigid split is undercut-free (best: {best} pieces, "
         f"{100*results[best]['undercut_fraction']:.1f}% of surface locked). Options: "
@@ -507,7 +510,8 @@ def make_mold(stl: Path, out: Path, s: Settings) -> Report:
     tm = load_model(stl, s, rep)
     M_model = to_manifold(tm)
     results = undercut_analysis(tm, s, rep)
-    radial_ok = any(results[n]["undercut_fraction"] <= s.undercut_tol for n in RADIAL_COUNTS)
+    allowed = [n for n in RADIAL_COUNTS if n <= s.max_pieces]
+    radial_ok = any(results[n]["undercut_fraction"] <= s.undercut_tol for n in allowed)
     if s.method == "radial" or (s.method == "auto" and (radial_ok or s.pieces != "auto")):
         rep.method = "radial"
         return make_mold_radial(tm, M_model, results, out, s, rep)
@@ -692,10 +696,22 @@ def make_mold_planes(tm, M_model, out: Path, s: Settings, rep: Report) -> Report
     an = tm if len(tm.faces) <= 120000 else _decimate(tm, 120000)
     wax_an = _pour_only_cavity(to_manifold(an), an, H, s, Report())
     wax_an_t = to_trimesh(wax_an)
-    print(f"Plane search on {len(an.faces)} triangles (up to {s.max_pieces} pieces):")
+    sym = None
+    if s.symmetry != "off":
+        ns, os_, mdev, p95 = parting.find_mirror_plane(an)
+        rep.symmetry = dict(plane_normal=[round(float(v), 4) for v in ns], plane_offset=round(os_, 3),
+                            mean_dev_mm=round(mdev, 3), p95_dev_mm=round(p95, 3))
+        print(f"Mirror plane: normal {np.round(ns, 3).tolist()}, offset {os_:.2f} mm, "
+              f"deviation mean {mdev:.2f} / 95% {p95:.2f} mm")
+        if s.symmetry == "on" or p95 <= 0.01 * float(an.scale) + 0.5:
+            sym = (ns, os_)
+        else:
+            print("  model not symmetric enough - free-form planes")
+    print(f"Plane search on {len(an.faces)} triangles (up to {s.max_pieces} pieces"
+          f"{', mirror-symmetric' if sym else ''}):")
     cells, order, ifaces, table = parting.solve(
         wax_an_t, bmin, bmax, k_max=s.max_pieces, samples=s.samples,
-        tol=s.undercut_tol, seed=s.seed, log=print)
+        tol=s.undercut_tol, seed=s.seed, log=print, symmetry=sym)
     pts, nrm, V, Hm, dirs = cells.samples
     rep.plane_search = table
     rep.chosen_pieces = cells.K
@@ -730,7 +746,13 @@ def make_mold_planes(tm, M_model, out: Path, s: Settings, rep: Report) -> Report
     plan, detail = [], []
     STEP, CLEAN = 0.5, 1.0
 
+    mirror = getattr(cells, "mirror", {})
+    chosen = {}
+
     def cand_dirs(k):
+        q = mirror.get(k)
+        if q is not None and q in chosen:            # mirrored pair: mirrored direction
+            return [int(cells.mirror_dir[chosen[q]])]
         R = list(cells.release[k]) or [int(np.argmin(cells.viol_by_cell[k]))]
         c = dirs[R].sum(0); c /= np.linalg.norm(c) + 1e-12
         R.sort(key=lambda j: -(dirs[j] @ c))          # most central first
@@ -761,6 +783,7 @@ def make_mold_planes(tm, M_model, out: Path, s: Settings, rep: Report) -> Report
                 break
         _, k, j, w, pc = best
         remaining.discard(k)
+        chosen[k] = j
         plan.append((k, j))
         detail.append(dict(step=len(plan), cell=int(k),
                            pull_dir=[round(float(v), 3) for v in dirs[j]],
@@ -959,6 +982,8 @@ def parse_args(argv=None):
             ap.add_argument(flag, default=v, choices=["auto"] + [str(n) for n in RADIAL_COUNTS])
         elif f == "orient":
             ap.add_argument(flag, default=v, choices=["base-up", "as-is"])
+        elif f == "symmetry":
+            ap.add_argument(flag, default=v, choices=["auto", "on", "off"])
         elif f == "method":
             ap.add_argument(flag, default=v, choices=["auto", "radial", "planes"])
         elif f == "pour":

@@ -82,7 +82,20 @@ Some models can't be molded with vertical cuts around the wick, for example a fa
 
 Outputs gain `parting_planes.png`, which shows the model coloured by piece, with the parting faces and pull arrows. They also gain `parting_planes.json`, with every plane and half-space plus each piece's pull direction, in case you want to rebuild the split in CAD. Each piece is exported for printing lying on a flat face inside its release cone where possible, so its cavity faces up.
 
-`--method auto` (the default) uses the radial split when one is clean, and the planes method otherwise. You can force either with `--method radial` or `--method planes`. `--max-pieces` caps the plane search (default 8). The plane search takes about 1–3 minutes.
+**Symmetric splits (default for symmetric models).** If the model is mirror-symmetric, the tool finds the mirror plane and searches only symmetric layouts with at most `--max-pieces` pieces (default 4):
+
+| Layout | Pieces |
+|---|---|
+| A | left / right |
+| B | centre piece + left / right |
+| D | symmetric cut, then each side split left / right |
+| C | left / right, then the same cut mirrored in each half |
+| F | two centre pieces + left / right |
+| G | front / back cut; the centre side is split again by a second symmetric cut, the other side is split left / right |
+
+Every layout's planes are fine-tuned on the visibility map. The best ones then go through the release-cone, removal-order and demold checks. Mirrored pieces get mirrored pull directions and print as mirror images. If the model isn't symmetric, or with `--symmetry off`, the free-form plane tree is used instead; raise `--max-pieces` to let it use more pieces.
+
+`--method auto` (the default) uses the radial split when one is clean within `--max-pieces`, and the planes method otherwise. You can force either with `--method radial` or `--method planes`. The plane search takes about 1–3 minutes.
 
 ## 4. Print settings
 
@@ -137,7 +150,8 @@ A small locked fraction (≲ 0.5%) is usually fine. Paraffin and soy shrink 5–
 |---|---|---|
 | `--method` | auto | `auto` (radial if clean, else planes), `radial`, `planes` |
 | `--pieces` | auto | Radial method: `auto` or `2`–`6` |
-| `--max-pieces` | 8 | Planes method: upper limit on pieces |
+| `--max-pieces` | 4 | Upper limit on pieces, for both methods |
+| `--symmetry` | auto | Planes method: `auto` uses a mirror-symmetric split when the model is mirror-symmetric (95% of points within ~0.5 mm of their mirror image); `on` forces one; `off` uses free-form planes |
 | `--orient` | base-up | `base-up` flips a standing candle; `as-is` uses the STL orientation (pour face must be +Z) |
 | `--wall` | 6 | Min. wall around the cavity, mm |
 | `--floor` | 5 | Floor thickness under the tip, mm |
@@ -196,8 +210,8 @@ A job fails only if a model can't be processed at all, for example a non-waterti
 | `pillar_dome.stl`: tapered pillar, domed top, decorative ring groove | 2 pieces, 0% undercut |
 | `holes_3.stl`: 3 radial blind holes at 120° | 3 pieces (2 → 4.0%, 4 → 3.1%) |
 | `holes_4.stl`: 4 radial blind holes at 90° | 4 pieces (2 → 4.7%, 3 → 5.1%) |
-| `holes_6.stl`: 6 radial holes at 60° | 6 pieces (radial) |
-| `hooded_head.stl`: recessed face under a tilted brim | No radial split works → planes method, 7 pieces, no piece collisions, ≤ 2 mm³ wax contact in the demold simulation |
+| `holes_6.stl`: 6 radial holes at 60° | 6 pieces (radial, with `--max-pieces 6`) |
+| `hooded_head.stl`: recessed face under a tilted brim | No radial split works. Free-form planes (`--symmetry off --max-pieces 8`): 7 pieces, no piece collisions, ≤ 2 mm³ wax contact. Default (symmetric, ≤ 4 pieces): layout G, no collisions, ~15 mm³ wax contact |
 | `twisted_flutes.stl`: 8 flutes, 45° twist, 156k tris | 4 pieces, 0.17%; runs in ~4 s |
 
 On every rigid case the pieces are watertight, overlap by 0 mm³, and print with no overhangs inside the cavity.
