@@ -425,7 +425,7 @@ def demold_order(cells: Cells, dirs, ifaces):
                 d = dirs[j]
                 # must not move into a neighbour still in place
                 m = min([-(d @ separating_normal(cells, p, q)) for q in nbrs], default=1.0)
-                if m < -0.02:
+                if m < 0.0:            # strictly away from (or along) every neighbour
                     continue
                 keys = sum(1 for q in nbrs if (p, q) in ifaces
                            and d @ (-separating_normal(cells, p, q)) >= cos_key)
@@ -618,6 +618,19 @@ def symmetric_cells(pts, V, dirs, sym, k_max=4, n_ang=90, n_off=36, log=print):
         a = np.atleast_1d(a)
         return np.cos(a)[:, None] * e1 + np.sin(a)[:, None] * e2
 
+    zm = float(np.median(pts[:, 2]))
+
+    def pen(n, o):
+        """Tie-breaker worth < 1 sample: prefer vertical planes through the wick
+        axis. Horizontal-ish cuts are left free: levelling them can tip a pull
+        direction into the neighbouring piece."""
+        n = np.atleast_2d(n); o = np.atleast_1d(o); nz = np.abs(n[:, 2])
+        horiz = nz > 0.7
+        tilt_h = np.minimum(np.sqrt(np.clip(1 - nz ** 2, 0, 1)) / 0.5, 1)
+        tilt_v = np.minimum(nz / 0.5, 1)
+        off = np.minimum(np.abs(n[:, 2] * zm - o) / 20.0, 1)
+        return np.where(horiz, 0.0, 0.4 * tilt_v + 0.4 * off)
+
     def above(n, o):
         return (pts @ np.atleast_2d(n).T) > np.atleast_1d(o)[None, :]
 
@@ -627,6 +640,7 @@ def symmetric_cells(pts, V, dirs, sym, k_max=4, n_ang=90, n_off=36, log=print):
         cen = cen if side > 0 else ~cen
         vc, jc = single(cen); vp, jp = pair(~cen & L, ~cen & R)
         n = symn(a)
+        vc = vc + pen(n, o)
         planes = lambda c: [(n[c] * side, o[c] * side), (ns, os_)]
         return vc + vp, lambda c: ("B", planes(c), [[(0, 1)], [(0, -1), (1, 1)], [(0, -1), (1, -1)]],
                                    [int(jc[c]), int(jp[c]), int(mir[jp[c]])])
@@ -635,7 +649,7 @@ def symmetric_cells(pts, V, dirs, sym, k_max=4, n_ang=90, n_off=36, log=print):
         up = above(symn(a), o)
         v1, j1 = pair(up & L, up & R); v2, j2 = pair(~up & L, ~up & R)
         n = symn(a)
-        return v1 + v2, lambda c: ("D", [(n[c], o[c]), (ns, os_)],
+        return v1 + v2 + pen(n, o), lambda c: ("D", [(n[c], o[c]), (ns, os_)],
                                    [[(0, 1), (1, 1)], [(0, 1), (1, -1)], [(0, -1), (1, 1)], [(0, -1), (1, -1)]],
                                    [int(j1[c]), int(mir[j1[c]]), int(j2[c]), int(mir[j2[c]])])
 
@@ -644,7 +658,7 @@ def symmetric_cells(pts, V, dirs, sym, k_max=4, n_ang=90, n_off=36, log=print):
         nm = n @ Mref.T; om = o - 2 * os_ * (n @ ns)
         inL = above(n, o) & L; inR = above(nm, om) & R
         v1, j1 = pair(inL, inR); v2, j2 = pair(L & ~inL, R & ~inR)
-        return v1 + v2, lambda c: ("C", [(ns, os_), (n[c], o[c]), (nm[c], om[c])],
+        return v1 + v2 + pen(n, o), lambda c: ("C", [(ns, os_), (n[c], o[c]), (nm[c], om[c])],
                                    [[(0, 1), (1, 1)], [(0, 1), (1, -1)], [(0, -1), (2, 1)], [(0, -1), (2, -1)]],
                                    [int(j1[c]), int(j2[c]), int(mir[j1[c]]), int(mir[j2[c]])])
 
@@ -653,7 +667,7 @@ def symmetric_cells(pts, V, dirs, sym, k_max=4, n_ang=90, n_off=36, log=print):
         in2 = above(symn(a2), o2) & rest; c2 = rest & ~in2
         v1, j1 = single(c1); v2, j2 = single(c2); vp, jp = pair(in2 & L, in2 & R)
         n1, n2 = symn(a1), symn(a2)
-        return v1 + v2 + vp, lambda c: ("F", [(n1[c], o1[c]), (n2[c], o2[c]), (ns, os_)],
+        return v1 + v2 + vp + pen(n1, o1) + pen(n2, o2), lambda c: ("F", [(n1[c], o1[c]), (n2[c], o2[c]), (ns, os_)],
                                         [[(0, 1)], [(0, -1), (1, -1)], [(0, -1), (1, 1), (2, 1)],
                                          [(0, -1), (1, 1), (2, -1)]],
                                         [int(j1[c]), int(j2[c]), int(jp[c]), int(mir[jp[c]])])
@@ -667,7 +681,7 @@ def symmetric_cells(pts, V, dirs, sym, k_max=4, n_ang=90, n_off=36, log=print):
         c1 = sideA & up; c2 = sideA & ~up; rest = ~sideA
         v1, j1 = single(c1); v2, j2 = single(c2); vp, jp = pair(rest & L, rest & R)
         n1, n2 = symn(a1), symn(a2)
-        return v1 + v2 + vp, lambda c: ("G", [(n1[c] * side, o1[c] * side), (n2[c], o2[c]), (ns, os_)],
+        return v1 + v2 + vp + pen(n1, o1) + pen(n2, o2), lambda c: ("G", [(n1[c] * side, o1[c] * side), (n2[c], o2[c]), (ns, os_)],
                                         [[(0, 1), (1, 1)], [(0, 1), (1, -1)], [(0, -1), (2, 1)],
                                          [(0, -1), (2, -1)]],
                                         [int(j1[c]), int(j2[c]), int(jp[c]), int(mir[jp[c]])])
@@ -679,7 +693,10 @@ def symmetric_cells(pts, V, dirs, sym, k_max=4, n_ang=90, n_off=36, log=print):
     def grid_sym():
         n = symn(angs); pr = pts @ n.T
         offs = np.quantile(pr, qs, axis=0)
-        return np.tile(angs, len(qs)), offs.reshape(-1)
+        a_all, o_all = np.tile(angs, len(qs)), offs.reshape(-1)
+        # tidy candidate: the vertical plane through the wick axis
+        av = np.arctan2(1.0, 0.0)          # normal = e2 (horizontal, in the mirror plane)
+        return np.r_[a_all, av], np.r_[o_all, 0.0]
 
     def refine(ev, params, kinds, iters=10):
         """Coordinate search; kinds per param: 'a' angle, 'o' offset, 'n' normal (3-vector)."""
@@ -733,7 +750,7 @@ def symmetric_cells(pts, V, dirs, sym, k_max=4, n_ang=90, n_off=36, log=print):
     top_B = []
     for side in (+1, -1):
         v, mk = ev_B(ga, go, side)
-        for c in np.argsort(v)[:3]:
+        for c in np.argsort(v)[:6]:
             vr, lay = refine(lambda a, o: ev_B(a, o, side), [ga[c], go[c]], "ao")
             add(vr, lay); top_B.append((vr, side, lay))
     if k_max >= 4:
@@ -747,7 +764,7 @@ def symmetric_cells(pts, V, dirs, sym, k_max=4, n_ang=90, n_off=36, log=print):
         for c in np.argsort(v)[:3]:
             add(*refine(ev_C, [nQa[c], oQa[c]], "no"))
         # F: start from the best B centre pieces, add a second centre piece
-        for vb, side, lay in sorted(top_B, key=lambda t: t[0])[:3]:
+        for vb, side, lay in sorted(top_B, key=lambda t: t[0])[:6]:
             n1, o1 = lay[1][0]
             a1 = math.atan2(float(n1 @ e2), float(n1 @ e1)); o1 = float(o1)
             rest = ~((pts @ n1) > o1)
@@ -759,7 +776,7 @@ def symmetric_cells(pts, V, dirs, sym, k_max=4, n_ang=90, n_off=36, log=print):
                 add(*refine(ev_F, [a1, o1, a2s[c], o2s[c]], "aoao"))
 
         # G: best B cuts as front/back plane, then a second cut on the centre side
-        for vb, side, lay in sorted(top_B, key=lambda t: t[0])[:4]:
+        for vb, side, lay in sorted(top_B, key=lambda t: t[0])[:10]:
             n1, o1 = lay[1][0]
             n1 = n1 * side; o1 = o1 * side                      # undo the side flip
             a1 = math.atan2(float(n1 @ e2), float(n1 @ e1)); o1 = float(o1)

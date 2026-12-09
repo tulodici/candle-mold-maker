@@ -819,7 +819,7 @@ def make_mold_planes(tm, M_model, out: Path, s: Settings, rep: Report) -> Report
         R = list(cells.release[k]) or [int(np.argmin(cells.viol_by_cell[k]))]
         c = dirs[R].sum(0); c /= np.linalg.norm(c) + 1e-12
         R.sort(key=lambda j: -(dirs[j] @ c))          # most central first
-        sep_ok = [j for j in R if all(dirs[j] @ parting.separating_normal(cells, k, q) <= 0.02
+        sep_ok = [j for j in R if all(dirs[j] @ parting.separating_normal(cells, k, q) <= 0.0
                                       for q in remaining if q != k)]
         out = ([planned_dir[k]] if planned_dir[k] in sep_ok else []) + sep_ok[:4]
         if not out:                       # nothing collision-free: still try the best few
