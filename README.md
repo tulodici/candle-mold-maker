@@ -45,6 +45,9 @@ Undercut area by piece count:
 | File | What |
 |---|---|
 | `piece_N_print.stl` | **Print these.** Already oriented: outer face on the bed, cavity facing up |
+| `all_pieces_plate.3mf` | **Everything on one build plate** (`--plate`, default 256×256 mm). Each piece is a separate object, so the slicer can still move or support it individually |
+| `all_pieces_plate.stl` | Same layout as one mesh, for slicers without 3MF. Use "split to objects" if needed |
+| `plate_layout.png` | Top view of the plate layout |
 | `piece_N_assembled.stl` | Pieces in assembled position (for checking in a viewer or slicer) |
 | `wick_centering_bar.stl` | Bar that sits across the pour opening and holds the wick centered |
 | `model_in_mold_orientation.stl` | Your model as positioned inside the mold |
@@ -160,6 +163,7 @@ A small locked fraction (≲ 0.5%) is usually fine. Paraffin and soy shrink 5–
 | `--key-d` / `--key-h` | 6 / 3 | Registration cone base diameter / height, mm |
 | `--clearance` | 0.25 | Key fit clearance, mm (0.2 tight, 0.35 loose) |
 | `--groove-depth` / `--groove-w` | 1.5 / 6 | Strap grooves; depth 0 disables them |
+| `--plate` | 256x256 | Build plate for the all-pieces file, e.g. `220x220`, `250x210`; `""` skips it. If the pieces don't fit, you get a warning and a layout on a larger virtual bed (print in two batches) |
 | `--pour` | auto | `open` (base footprint), `sprue` (funnel), or `auto` |
 | `--sprue-d` | 12 | Sprue diameter if used, mm |
 | `--undercut-tol` | 0.005 | Max locked surface fraction for a rigid split |

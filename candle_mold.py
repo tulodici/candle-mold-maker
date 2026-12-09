@@ -124,7 +124,8 @@ class Settings:
     method: str = "auto"          # auto | radial | planes
     pieces: str = "auto"          # auto | 2..6   (radial method)
     max_pieces: int = 4           # upper limit on pieces (both methods)
-    symmetry: str = "auto"        # auto | on | off  (planes method: mirror-symmetric split)
+    symmetry: str = "auto"        # auto | on | off
+    plate: str = "256x256"        # build plate size for the all-pieces file (mm), "" = skip  (planes method: mirror-symmetric split)
     orient: str = "base-up"       # base-up | as-is
     wall: float = 6.0             # min wall around the cavity (mm)
     floor: float = 5.0            # mold floor under the candle tip (mm)
@@ -159,6 +160,7 @@ class Report:
     warnings: list = field(default_factory=list)
     method: str = ""
     symmetry: dict = field(default_factory=dict)
+    plate: dict = field(default_factory=dict)
     pieces_detail: list = field(default_factory=list)
     plane_search: list = field(default_factory=list)
     files: list = field(default_factory=list)
@@ -505,6 +507,20 @@ def _equal_axes(ax, meshes, pad):
 # main pipeline
 # --------------------------------------------------------------------------- #
 def make_mold(stl: Path, out: Path, s: Settings) -> Report:
+    rep = _make_mold(stl, out, s)
+    if s.plate:
+        W, Hp = (float(v) for v in s.plate.lower().split("x"))
+        rep.plate = make_plate(out, (W, Hp))
+        rep.files += ["all_pieces_plate.3mf", "all_pieces_plate.stl", "plate_layout.png"]
+        if not rep.plate["fits"]:
+            rep.warnings.append(f"Pieces don't fit one {s.plate} mm plate together "
+                                f"(need about {rep.plate['used_mm'][0]:.0f} x {rep.plate['used_mm'][1]:.0f} mm); "
+                                "the plate file uses a bigger virtual bed - print in two batches.")
+        (out / "report.json").write_text(json.dumps(asdict(rep), indent=2, default=float))
+    return rep
+
+
+def _make_mold(stl: Path, out: Path, s: Settings) -> Report:
     out.mkdir(parents=True, exist_ok=True)
     rep = Report(input=str(stl))
     tm = load_model(stl, s, rep)
@@ -969,6 +985,116 @@ def render_preview_vec(pieces, pulls, model, out: Path, undercut_pts=None):
     ax2.set_title("Model in mold orientation (red = still locked)")
     ax2.view_init(elev=28, azim=-60)
     plt.tight_layout(); fig.savefig(out, dpi=110); plt.close(fig)
+
+
+# --------------------------------------------------------------------------- #
+# build plate: all print pieces in one file
+# --------------------------------------------------------------------------- #
+def _footprint_rotation(m: trimesh.Trimesh):
+    """Rotation about Z that makes the XY footprint's bounding rectangle smallest."""
+    from shapely.geometry import MultiPoint
+    hull = MultiPoint(m.vertices[:, :2][::max(1, len(m.vertices) // 20000)]).convex_hull
+    rect = hull.minimum_rotated_rectangle
+    xy = np.asarray(rect.exterior.coords)[:2]
+    ang = math.atan2(xy[1, 1] - xy[0, 1], xy[1, 0] - xy[0, 0])
+    if rect.area > 0.95 * hull.envelope.area:        # not worth leaving the axes
+        return np.eye(4)
+    return trimesh.transformations.rotation_matrix(-ang, [0, 0, 1])
+
+
+def _pack(sizes, W, Hp, gap):
+    """Bottom-left placement of rectangles (w, h) on a W x Hp plate, with 90 deg
+    rotation allowed. Returns [(x, y, rotated)] or None if they don't fit."""
+    placed = []                       # (x, y, w, h)
+    out = [None] * len(sizes)
+    order = sorted(range(len(sizes)), key=lambda i: -max(sizes[i]) * min(sizes[i]))
+    for i in order:
+        best = None
+        cands = {(0.0, 0.0)} | {(x + w + gap, y) for x, y, w, h in placed} | \
+                {(x, y + h + gap) for x, y, w, h in placed} | \
+                {(x + w + gap, 0.0) for x, y, w, h in placed} | {(0.0, y + h + gap) for x, y, w, h in placed}
+        for rot in (False, True):
+            w, h = sizes[i][::-1] if rot else sizes[i]
+            for x, y in cands:
+                if x + w > W or y + h > Hp:
+                    continue
+                if any(x < px + pw + gap - 1e-6 and px < x + w + gap - 1e-6 and
+                       y < py + ph + gap - 1e-6 and py < y + h + gap - 1e-6 for px, py, pw, ph in placed):
+                    continue
+                key = (max(x + w, max((p[0] + p[2] for p in placed), default=0)) *
+                       max(y + h, max((p[1] + p[3] for p in placed), default=0)), y, x)
+                if best is None or key < best[0]:
+                    best = (key, x, y, w, h, rot)
+        if best is None:
+            return None
+        _, x, y, w, h, rot = best
+        placed.append((x, y, w, h)); out[i] = (x, y, rot)
+    return out
+
+
+def make_plate(out: Path, plate=(256.0, 256.0), gap=8.0):
+    """Arrange piece_*_print.stl + wick bar on one bed -> 3MF (separate objects) + STL."""
+    files = sorted(out.glob("piece_*_print.stl"), key=lambda p: int(p.stem.split("_")[1]))
+    bar = out / "wick_centering_bar.stl"
+    if bar.exists():
+        files.append(bar)
+    meshes, names = [], []
+    for f in files:
+        m = trimesh.load_mesh(f)
+        m.apply_transform(_footprint_rotation(m))
+        m.apply_translation(-m.bounds[0])                # min corner at origin, on the bed
+        meshes.append(m); names.append(f.stem.replace("_print", ""))
+    sizes = [tuple(m.extents[:2]) for m in meshes]
+    layout = _pack(sizes, plate[0], plate[1], gap)
+    fits = layout is not None
+    if not fits:                                         # grow the virtual plate, warn
+        k = 1.0
+        while layout is None:
+            k *= 1.15
+            layout = _pack(sizes, plate[0] * k, plate[1] * k, gap)
+    scene = trimesh.Scene()
+    combined = []
+    for m, name, (x, y, rot) in zip(meshes, names, layout):
+        if rot:
+            m.apply_transform(trimesh.transformations.rotation_matrix(math.pi / 2, [0, 0, 1]))
+            m.apply_translation(-m.bounds[0])
+        m.apply_translation([x, y, 0])
+        scene.add_geometry(m, node_name=name, geom_name=name)
+        combined.append(m)
+    allm = trimesh.util.concatenate(combined)
+    used = allm.bounds[1, :2]
+    # centre the group on the plate
+    shift = [(plate[0] - used[0]) / 2 if fits else 0, (plate[1] - used[1]) / 2 if fits else 0, 0]
+    for g in scene.geometry.values():
+        g.apply_translation(shift)
+    allm.apply_translation(shift)
+    scene.export(out / "all_pieces_plate.3mf")
+    allm.export(out / "all_pieces_plate.stl")
+    _plate_png(combined, plate, out / "plate_layout.png", names)
+    return dict(plate_mm=list(plate), fits=fits, used_mm=[round(float(v), 1) for v in used],
+                objects=names)
+
+
+def _plate_png(meshes, plate, path, names):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Rectangle
+    fig, ax = plt.subplots(figsize=(6, 6))
+    ax.add_patch(Rectangle((0, 0), *plate, fill=False, lw=1.5, ls="--", color="k"))
+    for i, (m, n) in enumerate(zip(meshes, names)):
+        d = _decimate(m, 15000)
+        tri = d.triangles[:, :, :2]
+        from matplotlib.collections import PolyCollection
+        ax.add_collection(PolyCollection(tri, facecolors=PIECE_COLORS[i % 10], edgecolors="none"))
+        c = m.bounds.mean(0)
+        ax.text(c[0], c[1], n.replace("_", " "), ha="center", va="center", fontsize=9,
+                rotation=90 if m.extents[1] > 2 * m.extents[0] else 0,
+                fontweight="bold", color="k", bbox=dict(fc="white", ec="none", alpha=0.7))
+    lim = max(plate[0], plate[1], *(m.bounds[1, :2].max() for m in meshes)) + 5
+    ax.set_xlim(-5, lim); ax.set_ylim(-5, lim); ax.set_aspect("equal")
+    ax.set_title(f"Build plate {plate[0]:.0f} x {plate[1]:.0f} mm (top view)")
+    fig.tight_layout(); fig.savefig(path, dpi=110); plt.close(fig)
 
 
 def parse_args(argv=None):
