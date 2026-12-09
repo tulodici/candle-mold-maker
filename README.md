@@ -1,6 +1,6 @@
 # STL → 3D-printable candle mold (multi-piece, parting planes found from the geometry)
 
-`candle_mold.py` takes a candle model and builds a rigid, printable multi-part mold. It picks the piece count from the geometry, adds registration keys, a pour opening, a wick channel and strap grooves, and exports print-ready STLs that need no supports inside the cavity.
+`candle_mold.py` takes a candle model and builds a rigid, printable multi-part mold. It picks the piece count from the geometry, adds tongue-and-groove seals on the seams, a pour opening and a wick channel, and exports print-ready STLs that need no supports inside the cavity.
 
 ```
 pip install -r requirements.txt
@@ -69,7 +69,7 @@ Undercut area by piece count:
    - a Ø `--wick-d` channel down the axis through the floor.
 5. **Split.** The shell is cut into N wedges around the wick axis. All parting planes contain the axis, so every piece carries part of the wick channel. You lay the wick in rather than threading it.
 6. **Registration keys.** Each parting plane gets two truncated cones, placed between the cavity and the outer wall. They are male on one piece and female, with `--clearance`, on the next.
-7. **Strap grooves.** Two shallow channels around the outside hold rubber bands or zip ties.
+7. **Outside.** Plain flat faces made to be held with clamps. Optional strap grooves for rubber bands: `--groove-depth 1.5`.
 8. **Print orientation.** Each piece is rotated so its pull direction points down into the bed. A piece with no undercut along its pull direction then has a cavity with **no overhangs**, so it prints without supports and the cavity comes out as clean top surfaces.
 
 ### When no radial split works: the planes method
@@ -148,7 +148,7 @@ By default (`--seal tongue`), every seam where it can work gets a **tongue-and-g
 ## 6. Cast
 
 1. Thread the wick through the floor hole. Seal the outside with mold putty, poster tack or a dab of hot glue.
-2. Close the mold so the wick lies in the half-channels; the tongues snap into their grooves. Strap it in the strap grooves with rubber bands or zip ties. Seal from outside every seam the report lists as unsealed (putty or tape), and any seam at all if your wax runs very thin.
+2. Close the mold so the wick lies in the half-channels; the tongues snap into their grooves. Clamp it shut: a spring or bar clamp across every seam, padded so it doesn't dent the faces (TPU especially). Seal from outside every seam the report lists as unsealed (putty or tape), and any seam at all if your wax runs very thin.
 3. Pull the wick taut and clip it into the **wick-centering bar** across the pour opening.
 4. Heat the wax (thermometer!). Typical pour temperatures:
 
@@ -161,7 +161,7 @@ By default (`--seal tongue`), every seam where it can work gets a **tongue-and-g
    `report.json` gives the wax mass. Melt about 15% extra for the top-up pour.
 5. Pour slowly into the opening and tap the mold to release bubbles.
 6. **Top-up.** Wax shrinks and leaves a sinkhole around the wick. After 1–2 h, poke relief holes next to the wick and pour again at ~5 °C hotter.
-7. Let it cool completely (several hours; a short fridge stint at the end helps release). Undo the straps and pull the pieces straight out along their pull directions.
+7. Let it cool completely (several hours; a short fridge stint at the end helps release). Release the clamps and take the pieces off in numbered order, each along its pull direction (peel them, if printed in TPU).
 8. Trim the wick at the tip. Level the base, which is the pour face, on a warm pan or with a heat gun. Buff the seams with nylon tights.
 
 ## 7. When the tool warns you
@@ -197,7 +197,7 @@ A small locked fraction (≲ 0.5%) is usually fine. Paraffin and soy shrink 5–
 | `--seal-margin` / `--seal-edge` | 3 / 2.5 | Tongue distance from the cavity / from the edges of a seam, mm |
 | `--key-d` / `--key-h` | 6 / 3 | Registration cone base diameter / height, mm (`--seal pins`) |
 | `--clearance` | 0.25 | Key fit clearance, mm (0.2 tight, 0.35 loose) |
-| `--groove-depth` / `--groove-w` | 1.5 / 6 | Strap grooves; depth 0 disables them |
+| `--groove-depth` / `--groove-w` | 0 / 6 | Strap grooves for rubber bands around the outside; 0 = none (clamp the mold) |
 | `--plate` | 256x256 | Build plate for the all-pieces file, e.g. `220x220`, `250x210`; `""` skips it. If the pieces don't fit, you get a warning and a layout on a larger virtual bed (print in two batches) |
 | `--pour` | auto | `open` (base footprint), `sprue` (funnel), or `auto` |
 | `--sprue-d` | 12 | Sprue diameter if used, mm |

@@ -17,7 +17,7 @@ Pipeline
      ray-cast the surface along each piece's pull direction. Pick the fewest
      pieces whose undercut area is below the threshold.
   4. Build the mold: shell (rectangle or hexagon fitted to the model) minus
-     cavity (model + pour opening + wick channel), strap grooves outside.
+     cavity (model + pour opening + wick channel); optional strap grooves outside.
   5. Split the shell into N wedges around the wick axis, add male/female
      registration cones on every parting face.
   6. Export assembled pieces, print-ready pieces (outer face on the bed,
@@ -144,7 +144,7 @@ class Settings:
     key_d: float = 6.0            # registration cone base diameter (mm)
     key_h: float = 3.0            # registration cone height (mm)
     clearance: float = 0.25       # fit clearance for female keys (mm)
-    groove_depth: float = 1.5     # strap groove depth (0 = none)
+    groove_depth: float = 0.0     # strap grooves for bands around the outside (mm deep, 0 = none: use clamps)
     groove_w: float = 6.0
     undercut_tol: float = 0.005   # max undercut area fraction accepted
     angle_step: float = 5.0       # split angle search step (deg)
