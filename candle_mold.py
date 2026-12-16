@@ -1132,57 +1132,82 @@ def print_transform(piece: trimesh.Trimesh, down: np.ndarray) -> np.ndarray:
     return S @ T
 
 
+def _raster(geom, X, Y):
+    """Boolean mask of the grid points (X, Y) inside a shapely geometry."""
+    import shapely
+    if geom is None or geom.is_empty:
+        return np.zeros(X.shape, bool)
+    return shapely.contains_xy(geom, X, Y)
+
+
 def slim_piece(piece: mf.Manifold, T: np.ndarray, cavity: mf.Manifold, H: float, s,
-               layer=1.0) -> mf.Manifold:
+               pitch=0.35, layer=0.5) -> mf.Manifold:
     """Carve the piece (in its print position T, bed at z=0) down to what it needs:
     material within s.wall of the cavity, plus the bottom s.slim_foot mm of the mold
-    (so it stands while pouring). Built top-down in `layer` mm slabs; each slab may
-    be at most one layer narrower than the one above it, so every outer wall leans
-    out at 45 degrees or less (no supports). Bed face and seam faces stay flat."""
+    (so it stands while pouring).
+
+    Works on a voxel grid in the print frame (pitch mm across, layer mm up). Going
+    down from the seam face, each layer keeps what it needs plus the layer above
+    eroded by one voxel, so the outside leans out by at most pitch per layer (about
+    40 degrees from vertical). Any part of a layer that would then hang more than one
+    voxel out over the layer below (a V that has narrowed to a knife edge, the tip of
+    a thin bulge) gets a support wall at least 5 voxels wide straight down to the bed,
+    so nothing floats. The result is meshed with marching cubes on a
+    lightly smoothed mask: a smooth slope rather than steps, with no ledges."""
+    from scipy import ndimage
+    from skimage import measure
     Pm = transform_manifold(piece, T)
     cav = transform_manifold(cavity, T)
-    D = float(s.wall) + 0.5          # + margin for the sampled sphere / simplified outlines
-    zmax = Pm.bounding_box()[5]
-    zs = np.arange(-D, zmax + D + layer, layer / 2)
-    cav_sl = {round(float(z), 3): cs_to_shapely(cav.slice(float(z))).simplify(0.15) for z in zs}
-    dz_samples = np.r_[0.0, np.arange(1.5, D, 1.5), D - 0.4]   # sphere of radius D, sampled
-    foot = None
-    if s.slim_foot > 0:                    # bottom of the mold in casting position
-        Tinv = np.linalg.inv(T)
+    D = float(s.wall) + 0.8             # margin for the voxel grid and the smoothing
+    x0, y0, _, x1, y1, zmax = Pm.bounding_box()
+    pad = 2 * pitch
+    xs = np.arange(x0 - pad, x1 + pad + pitch, pitch)
+    ys = np.arange(y0 - pad, y1 + pad + pitch, pitch)
+    zs = np.arange(-2 * layer, zmax + D + layer, layer)
+    X, Y = np.meshgrid(xs, ys, indexing="ij")
+    cavm = np.stack([_raster(cs_to_shapely(cav.slice(float(z))), X, Y) for z in zs])
+    dist = ndimage.distance_transform_edt(~cavm, sampling=(layer, pitch, pitch))
+    need = dist <= D
+    if s.slim_foot > 0:                 # bottom of the mold in casting position
         slab = mf.Manifold.cube([1e4, 1e4, s.slim_foot]).translate([-5e3, -5e3, -1.0])
         foot = transform_manifold(piece ^ slab, T)
-    bases = np.arange(0.0, zmax, layer)
-    polys = [None] * len(bases)
-    prev = None
-    for i in range(len(bases) - 1, -1, -1):           # top slab first
-        b0, b1 = bases[i], min(bases[i] + layer, zmax)
-        parts = []
-        for dz in dz_samples:
-            r = math.sqrt(max(D * D - dz * dz, 0.0))
-            for z in {b0 - dz, b1 + dz, (b0 + b1) / 2} if dz > 0 else {b0, (b0 + b1) / 2, b1}:
-                zq = round(float(zs[np.argmin(np.abs(zs - z))]), 3)
-                g = cav_sl[zq]
+        for k, z in enumerate(zs):
+            if -layer < z < zmax + layer:
+                g = cs_to_shapely(foot.slice(float(min(max(z, 0.05), zmax - 0.05))))
                 if not g.is_empty:
-                    parts.append(g.buffer(r, resolution=4))
-        if foot is not None:
-            for z in (b0 + 0.05, (b0 + b1) / 2, b1 - 0.05):
-                g = cs_to_shapely(foot.slice(float(z)))
-                if not g.is_empty:
-                    parts.append(g.buffer(0.5))
-        if prev is not None and not prev.is_empty:
-            parts.append(prev.buffer(-layer * 0.98, join_style=2))   # 45 deg support
-        cur = unary_union(parts).buffer(0) if parts else Polygon()
-        polys[i] = cur
-        prev = cur
-    stack = None
-    for b0, poly in zip(bases, polys):
-        if poly is None or poly.is_empty:
-            continue
-        sl = extrude(poly, b0 - (0.05 if b0 > 0 else 1.0), min(b0 + layer, zmax) + 0.05 + (1.0 if b0 + layer >= zmax else 0))
-        stack = sl if stack is None else stack + sl
-    if stack is None:
-        return piece
-    return transform_manifold(Pm ^ stack, np.linalg.inv(T))
+                    need[k] |= _raster(g.buffer(pitch), X, Y)
+    cross = ndimage.generate_binary_structure(2, 1)
+    square = np.ones((3, 3), bool)
+    ktop = int(np.searchsorted(zs, zmax + layer))
+    S = np.zeros_like(need)
+    S[ktop - 1] = need[ktop - 1]
+    sup = np.zeros_like(need[0])                  # vertical support walls, never eroded
+    for k in range(ktop - 2, -1, -1):
+        up = S[k + 1]
+        st = square if k % 3 == 0 else cross     # octagon-shaped steps, < 40 deg every way
+        low = need[k] | ndimage.binary_erosion(up & ~sup, st) | sup
+        hang = up & ~ndimage.binary_dilation(low, square)   # nothing within one voxel below
+        if hang.any():
+            lab, n = ndimage.label(hang, square)
+            sizes = ndimage.sum(hang, lab, np.arange(1, n + 1))
+            speck = np.isin(lab, 1 + np.flatnonzero(sizes < 6)) & ~need[k + 1]
+            S[k + 1] &= ~speck                   # raster specks: trim, don't prop up
+            hang &= ~speck
+        if hang.any():                           # real edges: a wall >= 5 voxels wide to the bed
+            sup = sup | ndimage.binary_dilation(hang, square, iterations=2)
+            low = low | sup
+        S[k] = low
+    S[:2] = S[2] | S[:2]                         # bed layers: no narrowing at the very bottom
+    vol = ndimage.gaussian_filter(S.astype(np.float32), sigma=(1.2, 0.6, 0.6))
+    vol = np.pad(vol, 1)
+    v, f, _, _ = measure.marching_cubes(vol, 0.5, spacing=(layer, pitch, pitch))
+    v = v - [layer, pitch, pitch] + [zs[0], xs[0], ys[0]]
+    hull = trimesh.Trimesh(v[:, [1, 2, 0]], f[:, ::-1], process=True)
+    if hull.volume < 0:
+        hull.invert()
+    lid = mf.Manifold.cube([1e4, 1e4, 1e3]).translate([-5e3, -5e3, zs[ktop - 1] + layer / 2])
+    out = Pm ^ (to_manifold(hull) + lid)         # the seam faces stay as they are
+    return transform_manifold(out, np.linalg.inv(T))
 
 
 def add_pry_notches2(pieces, seams, H, cav_tree, s, rep):

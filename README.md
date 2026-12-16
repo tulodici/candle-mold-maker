@@ -138,10 +138,11 @@ To save material, every vertical edge of the block and the top rim get a **45° 
 
 With `--slim on` (the default) each piece is carved down to a shell that follows the candle instead of a square block. The shell keeps `--wall` (about 9 mm with tongue seals) of material around the cavity everywhere, so the seal ridge, its groove and the pry notches stay intact.
 
-- The carving is done in the piece's print orientation, seam face down on the bed. Each 1 mm layer may step in by at most one layer width, so the outside slopes at 45° or steeper and prints without supports, like the chamfers.
+- The carving is done in the piece's print orientation, cavity up, back on the bed, on a 0.35 mm voxel grid. Going down layer by layer, the outside steps in by at most one voxel per 0.5 mm, so it slopes at under 40° from vertical in every direction. It is meshed as a smooth surface, so there are no stair ledges for the slicer to flag.
+- Where a narrow part (such as the tip end) would make that slope close to a knife edge above the bed, a short support wall at least 1.75 mm thick is built straight down under it. These walls are part of the print. Nothing starts in mid-air, so no slicer supports are needed.
 - The bottom `--slim-foot` mm of the mold (5 mm by default; the base when pouring) stays full width, so the closed mold stands flat and the clamps have something square to bite on.
 - `report.json` gives `slim_saved_cm3` and, per piece, the print overhang that is left (`print_overhang_cm2`, `print_cavity_overhang_cm2`).
-- Example: the 12 cm Christmas tree as a 2-piece PLA mold went from 536 to 237 cm³ of filament, with 0 cm² of overhang inside the cavity.
+- Example: the 12 cm Christmas tree as a 2-piece PLA mold went from 536 to 265 cm³ of filament, with 0 cm² of overhang inside the cavity.
 - `--slim off` gives the old rectangular block, which is easier to clamp evenly.
 
 ### Demolding aids: pry notches and air vents
