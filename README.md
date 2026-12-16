@@ -134,6 +134,16 @@ With tongue seals the walls (and the floor under the candle) are at least `seal 
 
 To save material, every vertical edge of the block and the top rim get a **45° flat cut** (`--trim`, on by default), as deep as possible while staying a full wall thickness away from the cavity. The base stays square so the mold stands steady while you pour, and the middle of each side stays flat for clamps. The cut faces are flat too, so pieces still print lying flat; 45° faces need no support. Ridges are clipped to the trimmed block. Examples: the cactus mold uses 697 cm³ and the character head 491 cm³, against 730 and 619 cm³ for the old untrimmed 6 mm-wall blocks.
 
+### Slimming: less filament, same print orientation
+
+With `--slim on` (the default) each piece is carved down to a shell that follows the candle instead of a square block. The shell keeps `--wall` (about 9 mm with tongue seals) of material around the cavity everywhere, so the seal ridge, its groove and the pry notches stay intact.
+
+- The carving is done in the piece's print orientation, seam face down on the bed. Each 1 mm layer may step in by at most one layer width, so the outside slopes at 45° or steeper and prints without supports, like the chamfers.
+- The bottom `--slim-foot` mm of the mold (5 mm by default; the base when pouring) stays full width, so the closed mold stands flat and the clamps have something square to bite on.
+- `report.json` gives `slim_saved_cm3` and, per piece, the print overhang that is left (`print_overhang_cm2`, `print_cavity_overhang_cm2`).
+- Example: the 12 cm Christmas tree as a 2-piece PLA mold went from 536 to 237 cm³ of filament, with 0 cm² of overhang inside the cavity.
+- `--slim off` gives the old rectangular block, which is easier to clamp evenly.
+
 ### Demolding aids: pry notches and air vents
 
 - **Pry notches.** Every seam gets small V-notches where it meets the outside of the block: two per seam, on the side faces, 4 mm wide, 2 mm deep into each piece and 14 mm long. Twist a flat screwdriver or putty knife in one to crack the pieces apart, so the force goes into the mold rather than the candle. They stop short of the seal ridges and stay at least 2 mm from the cavity. Size: `--pry-width`, `--pry-depth`, `--pry-length`; `--pry-depth 0` turns them off.
@@ -208,6 +218,8 @@ A small locked fraction (≲ 0.5%) is usually fine. Paraffin and soy shrink 5–
 | `--trim` | on | 45° cuts off the block edges where material isn't needed (`--trim off` keeps a full box) |
 | `--vent-d` | 1.5 | Air vent diameter, mm; 0 = no vents |
 | `--pry-depth` / `--pry-width` / `--pry-length` | 2 / 4 / 14 | Pry notches on the seams, mm; depth 0 = none |
+| `--slim` | on | Carve each piece to a shell `--wall` thick around the cavity, printable flat without supports |
+| `--slim-foot` | 5 | Full-width band kept at the mold base, mm |
 | `--seal` | tongue | `tongue` (ridge and slot around the cavity), `pins`, `none` |
 | `--seal-width` / `--seal-height` | 3 / 1.5 | Tongue base width / height, mm |
 | `--seal-margin` / `--seal-edge` | 3 / 2.5 | Tongue distance from the cavity / from the edges of a seam, mm |

@@ -146,6 +146,8 @@ class Settings:
     pry_width: float = 4.0        # pry notch width across the seam (mm)
     pry_length: float = 14.0      # pry notch length along the seam (mm)
     trim: bool = True             # cut 45 deg flats off the block edges where material isn't needed
+    slim: bool = True             # carve each piece to a wall round the cavity (printable as oriented)
+    slim_foot: float = 5.0        # keep the full block this high at the mold's base, to stand on (mm)
     key_d: float = 6.0            # registration cone base diameter (mm)
     key_h: float = 3.0            # registration cone height (mm)
     clearance: float = 0.25       # fit clearance for female keys (mm)
@@ -174,6 +176,7 @@ class Report:
     vents: list = field(default_factory=list)
     pry_notches: int = 0
     trim_cuts: int = 0
+    slim_saved_cm3: float = 0.0
     wall_used_mm: float = 0.0
     mold_dims_mm: list = field(default_factory=list)
     mold_volume_cm3: float = 0.0
@@ -672,12 +675,18 @@ def make_mold_radial(tm, M_model, results, out: Path, s: Settings, rep: Report) 
         u = unit(beta)
         P = (rr[:, None, None] * u[None, None, :] + zz[None, :, None] * np.array([0, 0, 1.0])).reshape(-1, 3)
         seam_list.append((P, unit(beta + 90)))
-    pieces = add_pry_notches(pieces, seam_list, shell, H, cav_tree, s, rep)
+    # print position of each piece (outer face on the bed, cavity up), then carve
+    Ts = [print_transform(to_trimesh(pc), unit(c)) for pc, c in zip(pieces, centres)]
+    if s.slim:
+        before = sum(p.volume() for p in pieces)
+        pieces = [_clean_bodies(slim_piece(pc, T, cavity, H, s))[0] for pc, T in zip(pieces, Ts)]
+        rep.slim_saved_cm3 = round((before - sum(p.volume() for p in pieces)) / 1000, 1)
+    pieces = add_pry_notches2(pieces, seam_list, H, cav_tree, s, rep)
     pieces = add_air_vents(pieces, tm, float(tm.bounds[1, 2]) - 3.0, H, s, rep)
 
     # export
     tms = []
-    for i, (pc, c) in enumerate(zip(pieces, centres), 1):
+    for i, (pc, c, T) in enumerate(zip(pieces, centres, Ts), 1):
         if len(pc.decompose()) > 1:
             rep.warnings.append(f"Piece {i} came out as several loose bodies: a parting "
                                 "plane cuts off part of a core or thin feature. Try --pieces "
@@ -687,7 +696,12 @@ def make_mold_radial(tm, M_model, results, out: Path, s: Settings, rep: Report) 
         f1 = out / f"piece_{i}_assembled.stl"
         f2 = out / f"piece_{i}_print.stl"
         t.export(f1)
-        print_orientation(t, c).export(f2)
+        q = t.copy(); q.apply_transform(T)
+        info = overhang_info(q, cav_tree, T)
+        rep.pieces_detail.append(dict(piece=i, pull_dir=[round(float(v), 3) for v in unit(c)],
+                                      print_overhang_cm2=info["overhang_cm2"],
+                                      print_cavity_overhang_cm2=info["cavity_overhang_cm2"]))
+        q.export(f2)
         rep.files += [f1.name, f2.name]
 
     bar = wick_bar(shell, s)
@@ -796,6 +810,7 @@ def flat_print_orientation(t: trimesh.Trimesh, min_face_frac=0.03, cavity_tree=N
             continue
         T = trimesh.geometry.align_vectors(n, [0, 0, -1])
         q = t.copy(); q.apply_transform(T); q.apply_translation([0, 0, -q.bounds[0, 2]])
+        q.metadata["down"] = n
         zc = q.triangles_center[:, 2]
         over = (q.face_normals[:, 2] < -0.74) & (zc > 0.3)
         over_a = float(q.area_faces[over].sum()) + 9 * float(q.area_faces[over & in_cav].sum())
@@ -812,6 +827,7 @@ def flat_print_orientation(t: trimesh.Trimesh, min_face_frac=0.03, cavity_tree=N
                           cavity_overhang_cm2=round(cav_a / 100, 2),
                           bed_contact_cm2=round(contact / 100, 1), height_mm=round(hgt, 1)))
     q = best[1]
+    best[2]["down"] = q.metadata["down"]
     q.apply_translation([-q.bounds[0, 0] - q.extents[0] / 2, -q.bounds[0, 1] - q.extents[1] / 2, 0])
     return q, best[2]
 
@@ -1104,6 +1120,166 @@ def chamfer_block(block: mf.Manifold, outline, z0, z1, cav_pts, keep, min_cut=3.
     return out, foot, cuts
 
 
+# --------------------------------------------------------------------------- #
+# carve each piece to the candle: keep a wall round the cavity, printable as-is
+# --------------------------------------------------------------------------- #
+def print_transform(piece: trimesh.Trimesh, down: np.ndarray) -> np.ndarray:
+    """4x4 transform that puts `down` on the bed and centres the piece."""
+    T = trimesh.geometry.align_vectors(np.asarray(down, float), [0, 0, -1])
+    b = trimesh.transform_points(piece.vertices, T)
+    lo, hi = b.min(0), b.max(0)
+    S = np.eye(4); S[:3, 3] = [-(lo[0] + hi[0]) / 2, -(lo[1] + hi[1]) / 2, -lo[2]]
+    return S @ T
+
+
+def slim_piece(piece: mf.Manifold, T: np.ndarray, cavity: mf.Manifold, H: float, s,
+               layer=1.0) -> mf.Manifold:
+    """Carve the piece (in its print position T, bed at z=0) down to what it needs:
+    material within s.wall of the cavity, plus the bottom s.slim_foot mm of the mold
+    (so it stands while pouring). Built top-down in `layer` mm slabs; each slab may
+    be at most one layer narrower than the one above it, so every outer wall leans
+    out at 45 degrees or less (no supports). Bed face and seam faces stay flat."""
+    Pm = transform_manifold(piece, T)
+    cav = transform_manifold(cavity, T)
+    D = float(s.wall) + 0.5          # + margin for the sampled sphere / simplified outlines
+    zmax = Pm.bounding_box()[5]
+    zs = np.arange(-D, zmax + D + layer, layer / 2)
+    cav_sl = {round(float(z), 3): cs_to_shapely(cav.slice(float(z))).simplify(0.15) for z in zs}
+    dz_samples = np.r_[0.0, np.arange(1.5, D, 1.5), D - 0.4]   # sphere of radius D, sampled
+    foot = None
+    if s.slim_foot > 0:                    # bottom of the mold in casting position
+        Tinv = np.linalg.inv(T)
+        slab = mf.Manifold.cube([1e4, 1e4, s.slim_foot]).translate([-5e3, -5e3, -1.0])
+        foot = transform_manifold(piece ^ slab, T)
+    bases = np.arange(0.0, zmax, layer)
+    polys = [None] * len(bases)
+    prev = None
+    for i in range(len(bases) - 1, -1, -1):           # top slab first
+        b0, b1 = bases[i], min(bases[i] + layer, zmax)
+        parts = []
+        for dz in dz_samples:
+            r = math.sqrt(max(D * D - dz * dz, 0.0))
+            for z in {b0 - dz, b1 + dz, (b0 + b1) / 2} if dz > 0 else {b0, (b0 + b1) / 2, b1}:
+                zq = round(float(zs[np.argmin(np.abs(zs - z))]), 3)
+                g = cav_sl[zq]
+                if not g.is_empty:
+                    parts.append(g.buffer(r, resolution=4))
+        if foot is not None:
+            for z in (b0 + 0.05, (b0 + b1) / 2, b1 - 0.05):
+                g = cs_to_shapely(foot.slice(float(z)))
+                if not g.is_empty:
+                    parts.append(g.buffer(0.5))
+        if prev is not None and not prev.is_empty:
+            parts.append(prev.buffer(-layer * 0.98, join_style=2))   # 45 deg support
+        cur = unary_union(parts).buffer(0) if parts else Polygon()
+        polys[i] = cur
+        prev = cur
+    stack = None
+    for b0, poly in zip(bases, polys):
+        if poly is None or poly.is_empty:
+            continue
+        sl = extrude(poly, b0 - (0.05 if b0 > 0 else 1.0), min(b0 + layer, zmax) + 0.05 + (1.0 if b0 + layer >= zmax else 0))
+        stack = sl if stack is None else stack + sl
+    if stack is None:
+        return piece
+    return transform_manifold(Pm ^ stack, np.linalg.inv(T))
+
+
+def add_pry_notches2(pieces, seams, H, cav_tree, s, rep):
+    """V-notches straddling each seam where it meets the outside of the mold
+    (works on any outer shape: finds the seam face's outer edge by slicing)."""
+    if s.pry_depth <= 0:
+        return pieces
+    from scipy.spatial import cKDTree
+    mold = None
+    for p in pieces:
+        mold = p if mold is None else mold + p
+    notches, count = None, 0
+    for P, n in seams:
+        n = np.asarray(n, float); n /= np.linalg.norm(n)
+        o = P.mean(0); o = o - (o @ n - float(np.median(P @ n))) * n
+        M = _plane_frame(n, o); Minv = np.linalg.inv(M)
+        sec = cs_to_shapely(transform_manifold(mold, Minv).slice(0.0))
+        if sec.is_empty:
+            continue
+        seam_tree = cKDTree(P)
+        polys = [sec] if sec.geom_type == "Polygon" else list(sec.geoms)
+        cands = []
+        for poly in polys:
+            ring = poly.exterior
+            L = ring.length
+            for t in np.arange(0, L, 2.0):
+                a, b = ring.interpolate(t - 1.0), ring.interpolate(t + 1.0)
+                c2 = np.array(ring.interpolate(t).coords[0])
+                tan = np.array([b.x - a.x, b.y - a.y])
+                if np.linalg.norm(tan) < 1e-6:
+                    continue
+                tan /= np.linalg.norm(tan)
+                m2 = np.array([tan[1], -tan[0]])
+                if poly.contains(Point(*(c2 + m2 * 0.5))):
+                    m2 = -m2
+                c3 = trimesh.transform_points(np.r_[c2, 0.0][None], M)[0]
+                m3 = M[:3, :3] @ np.r_[m2, 0.0]
+                if not (0.15 * H < c3[2] < 0.85 * H):
+                    continue
+                if seam_tree.query(c3)[0] > 3.0:                      # must be on this seam
+                    continue
+                if cav_tree.query(c3 - m3 * (s.pry_depth + 2.0))[0] < 2.0:
+                    continue
+                # straight enough for the notch length
+                a2 = np.array(ring.interpolate(t - s.pry_length / 2).coords[0])
+                b2 = np.array(ring.interpolate(t + s.pry_length / 2).coords[0])
+                u_, v_ = b2 - a2, c2 - a2
+                dev = abs(u_[0] * v_[1] - u_[1] * v_[0]) / (np.linalg.norm(u_) + 1e-9)
+                if dev > 1.5:
+                    continue
+                cands.append((c3, m3))
+        if not cands:
+            continue
+        picks = [min(cands, key=lambda c: c[0][2])]
+        far = max(cands, key=lambda c: np.linalg.norm(c[0] - picks[0][0]))
+        if np.linalg.norm(far[0] - picks[0][0]) > 25:
+            picks.append(far)
+        for c3, m3 in picks:
+            e = np.cross(n, m3)
+            if np.linalg.norm(e) < 0.3:
+                continue
+            e /= np.linalg.norm(e)
+            Tn = np.eye(4); Tn[:3, 0], Tn[:3, 1], Tn[:3, 2], Tn[:3, 3] = n, m3, e, c3
+            half = s.pry_width / 2
+            tri = Polygon([(-half, 0.6), (half, 0.6), (0, -s.pry_depth)])
+            prism = transform_manifold(extrude(tri, -s.pry_length / 2, s.pry_length / 2), Tn)
+            notches = prism if notches is None else notches + prism
+            count += 1
+    if notches is not None:
+        pieces = [pc - notches for pc in pieces]
+    rep.pry_notches = count
+    return pieces
+
+
+def overhang_info(q: trimesh.Trimesh, cav_tree, T):
+    """Overhang (cm2) of a print-oriented piece; ledges of the 45-degree slab steps
+    (<= 1 layer wide) are not counted. Cavity overhang reported separately."""
+    zc = q.triangles_center[:, 2]
+    down = (q.face_normals[:, 2] < -0.74) & (zc > 0.3)
+    in_cav = np.zeros(len(q.faces), bool)
+    if cav_tree is not None and down.any():
+        back = trimesh.transform_points(q.triangles_center[down], np.linalg.inv(T))
+        d, _ = cav_tree.query(back)
+        in_cav[np.where(down)[0]] = d < 0.3
+    # a step ledge has material within ~1 layer horizontally just below it
+    outer = down & ~in_cav
+    if outer.any():
+        pts = q.triangles_center[outer] - [0, 0, 0.6]
+        ok = np.zeros(len(pts), bool)
+        for dx, dy in ((1.1, 0), (-1.1, 0), (0, 1.1), (0, -1.1)):
+            ok |= q.contains(pts + [dx, dy, 0]) if q.is_watertight else ok
+        ledge = np.zeros(len(q.faces), bool); ledge[np.where(outer)[0][ok]] = True
+        outer &= ~ledge
+    return dict(overhang_cm2=round(float(q.area_faces[outer | (down & in_cav)].sum()) / 100, 1),
+                cavity_overhang_cm2=round(float(q.area_faces[down & in_cav].sum()) / 100, 2))
+
+
 def make_mold_planes(tm, M_model, out: Path, s: Settings, rep: Report) -> Report:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import parting
@@ -1284,7 +1460,19 @@ def make_mold_planes(tm, M_model, out: Path, s: Settings, rep: Report) -> Report
     for (a, b), (P, n_ab) in ifaces.items():
         if (b, a) not in seen:
             seen.add((a, b)); seam_list.append((P, n_ab))
-    pieces = add_pry_notches(pieces, seam_list, shell, H, cav_tree, s, rep)
+    # print position of each piece (a flat face on the bed, cavity up), then carve
+    Ts = {}
+    for k, j in order:
+        t = to_trimesh(_clean_bodies(pieces[k])[0])
+        q, info = flat_print_orientation(t, cavity_tree=cav_tree)
+        down = info["down"] if q is not None else _bed_direction(t, k, cells, dirs, dirs[j])[0]
+        Ts[k] = (print_transform(t, down), q is not None)
+    if s.slim:
+        before = sum(p.volume() for p in pieces)
+        for k in Ts:
+            pieces[k] = _clean_bodies(slim_piece(pieces[k], Ts[k][0], cavity, H, s))[0]
+        rep.slim_saved_cm3 = round((before - sum(p.volume() for p in pieces)) / 1000, 1)
+    pieces = add_pry_notches2(pieces, seam_list, H, cav_tree, s, rep)
     pieces = add_air_vents(pieces, tm, float(tm.bounds[1, 2]) - 3.0, H, s, rep)
 
     # --- export ------------------------------------------------------------------
@@ -1299,11 +1487,10 @@ def make_mold_planes(tm, M_model, out: Path, s: Settings, rep: Report) -> Report
         tms.append(t); downs.append(dirs[j])
         f1, f2 = out / f"piece_{i}_assembled.stl", out / f"piece_{i}_print.stl"
         t.export(f1)
-        q, info = flat_print_orientation(t, cavity_tree=cav_tree)
-        if q is None:                                   # no usable flat face: cavity up
-            down, _ = _bed_direction(t, k, cells, dirs, dirs[j])
-            q = print_orientation_vec(t, down)
-        detail[i - 1]["print_flat_on_bed"] = bool(info["flat_on_bed"])
+        T, flat = Ts[k]
+        q = t.copy(); q.apply_transform(T)
+        info = overhang_info(q, cav_tree, T)
+        detail[i - 1]["print_flat_on_bed"] = bool(flat)
         detail[i - 1]["print_overhang_cm2"] = info.get("overhang_cm2")
         detail[i - 1]["print_cavity_overhang_cm2"] = info.get("cavity_overhang_cm2")
         q.export(f2)
@@ -1600,6 +1787,10 @@ def main(argv=None):
         ang = v.get("best_split_angle_deg")
         print(f"  {k} pieces: {v['undercut_area_pct']:5.2f}%" + (f"  (split angle {ang:.0f} deg)" if ang is not None else ""))
     for dct in rep.pieces_detail:
+        if "locked_area_pct" not in dct:
+            print(f"  piece {dct['piece']}: pull {dct['pull_dir']}, overhang {dct.get('print_overhang_cm2')} cm2 "
+                  f"(cavity {dct.get('print_cavity_overhang_cm2')})")
+            continue
         print(f"  piece {dct['piece']}: pull {dct['pull_dir']}, locked {dct['locked_area_pct']}%, "
               f"demold overlap wax {dct['wax_overlap_mm3_at_0_5mm']} mm3 / pieces "
               f"{dct['piece_overlap_mm3_at_0_5mm']} mm3, flat on bed: {dct['print_flat_on_bed']}, "
