@@ -1211,7 +1211,8 @@ def slim_piece(piece: mf.Manifold, T: np.ndarray, cavity: mf.Manifold, H: float,
     if s.raft > 0:                               # mini raft: tie the bed footprints together
         fp = cs_to_shapely(out.slice(0.05))
         if fp.geom_type == "MultiPolygon" and len(fp.geoms) > 1:
-            out = out + extrude(fp.convex_hull.buffer(0.5, join_style=2), 0.0, float(s.raft))
+            raft = extrude(fp.convex_hull.buffer(0.5, join_style=2), 0.0, float(s.raft))
+            out = out + (raft ^ Pm)              # only where the full block was: no clash with seams
     return transform_manifold(out, np.linalg.inv(T))
 
 
