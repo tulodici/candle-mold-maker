@@ -140,9 +140,10 @@ With `--slim on` (the default) each piece is carved down to a shell that follows
 
 - The carving is done in the piece's print orientation, cavity up, back on the bed, on a 0.35 mm voxel grid. Going down layer by layer, the outside steps in by at most one voxel per 0.5 mm, so it slopes at under 40° from vertical in every direction. It is meshed as a smooth surface, so there are no stair ledges for the slicer to flag.
 - Where a narrow part (such as the tip end) would make that slope close to a knife edge above the bed, a short support wall at least 1.75 mm thick is built straight down under it. These walls are part of the print. Nothing starts in mid-air, so no slicer supports are needed.
+- If a piece then stands on the bed in several separate places (main body, base band, support walls), a thin raft (`--raft`, 0.8 mm by default, `0` = off) joins them for the first layers, so the walls can't wobble or get knocked loose by the nozzle. It sits on the outside back of the piece and doesn't touch the seams or the cavity. Leave it on after printing, or trim it off.
 - The bottom `--slim-foot` mm of the mold (5 mm by default; the base when pouring) stays full width, so the closed mold stands flat and the clamps have something square to bite on.
 - `report.json` gives `slim_saved_cm3` and, per piece, the print overhang that is left (`print_overhang_cm2`, `print_cavity_overhang_cm2`).
-- Example: the 12 cm Christmas tree as a 2-piece PLA mold went from 536 to 265 cm³ of filament, with 0 cm² of overhang inside the cavity.
+- Example: the 12 cm Christmas tree as a 2-piece PLA mold went from 536 to 268 cm³ of filament, with 0 cm² of overhang inside the cavity.
 - `--slim off` gives the old rectangular block, which is easier to clamp evenly.
 
 ### Demolding aids: pry notches and air vents
@@ -221,6 +222,7 @@ A small locked fraction (≲ 0.5%) is usually fine. Paraffin and soy shrink 5–
 | `--pry-depth` / `--pry-width` / `--pry-length` | 2 / 4 / 14 | Pry notches on the seams, mm; depth 0 = none |
 | `--slim` | on | Carve each piece to a shell `--wall` thick around the cavity, printable flat without supports |
 | `--slim-foot` | 5 | Full-width band kept at the mold base, mm |
+| `--raft` | 0.8 | Raft joining a slimmed piece's separate footprints on the bed, mm; 0 = none |
 | `--seal` | tongue | `tongue` (ridge and slot around the cavity), `pins`, `none` |
 | `--seal-width` / `--seal-height` | 3 / 1.5 | Tongue base width / height, mm |
 | `--seal-margin` / `--seal-edge` | 3 / 2.5 | Tongue distance from the cavity / from the edges of a seam, mm |

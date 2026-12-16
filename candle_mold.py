@@ -148,6 +148,7 @@ class Settings:
     trim: bool = True             # cut 45 deg flats off the block edges where material isn't needed
     slim: bool = True             # carve each piece to a wall round the cavity (printable as oriented)
     slim_foot: float = 5.0        # keep the full block this high at the mold's base, to stand on (mm)
+    raft: float = 0.8             # join separate bed footprints of a slimmed piece with a raft this thick (mm, 0 = off)
     key_d: float = 6.0            # registration cone base diameter (mm)
     key_h: float = 3.0            # registration cone height (mm)
     clearance: float = 0.25       # fit clearance for female keys (mm)
@@ -1207,6 +1208,10 @@ def slim_piece(piece: mf.Manifold, T: np.ndarray, cavity: mf.Manifold, H: float,
         hull.invert()
     lid = mf.Manifold.cube([1e4, 1e4, 1e3]).translate([-5e3, -5e3, zs[ktop - 1] + layer / 2])
     out = Pm ^ (to_manifold(hull) + lid)         # the seam faces stay as they are
+    if s.raft > 0:                               # mini raft: tie the bed footprints together
+        fp = cs_to_shapely(out.slice(0.05))
+        if fp.geom_type == "MultiPolygon" and len(fp.geoms) > 1:
+            out = out + extrude(fp.convex_hull.buffer(0.5, join_style=2), 0.0, float(s.raft))
     return transform_manifold(out, np.linalg.inv(T))
 
 
