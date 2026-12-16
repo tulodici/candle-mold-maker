@@ -842,7 +842,7 @@ def symmetric_cells(pts, V, dirs, sym, k_max=4, n_ang=90, n_off=36, log=print, o
 
     ga, go = grid_sym()
     top_B = []
-    for side in (+1, -1):
+    for side in ((+1, -1) if k_max >= 3 else ()):     # 3-piece layouts only if allowed
         v, mk = ev_B(ga, go, side)
         for c in np.argsort(v)[:6]:
             vr, lay = refine(lambda a, o: ev_B(a, o, side), [ga[c], go[c]], "ao")
