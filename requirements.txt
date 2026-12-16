@@ -7,3 +7,4 @@ networkx      # trimesh needs networkx + lxml to write the 3MF plate file
 lxml
 rtree
 matplotlib
+scikit-image  # marching cubes for the slimmed outer shell
