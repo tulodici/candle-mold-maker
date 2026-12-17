@@ -148,7 +148,9 @@ class Settings:
     trim: bool = True             # cut 45 deg flats off the block edges where material isn't needed
     slim: bool = True             # carve each piece to a wall round the cavity (printable as oriented)
     slim_foot: float = 5.0        # keep the full block this high at the mold's base, to stand on (mm)
-    raft: float = 0.8             # join separate bed footprints of a slimmed piece with a raft this thick (mm, 0 = off)
+    raft: float = 0.4             # mini raft under each slimmed piece, joining its footprints (mm, 0 = off)
+    raft_rim: float = 1.5         # how far the raft reaches past the footprint (mm)
+    raft_link: float = 4.0        # width of the strips joining separate footprints (mm)
     key_d: float = 6.0            # registration cone base diameter (mm)
     key_h: float = 3.0            # registration cone height (mm)
     clearance: float = 0.25       # fit clearance for female keys (mm)
@@ -678,12 +680,15 @@ def make_mold_radial(tm, M_model, results, out: Path, s: Settings, rep: Report) 
         seam_list.append((P, unit(beta + 90)))
     # print position of each piece (outer face on the bed, cavity up), then carve
     Ts = [print_transform(to_trimesh(pc), unit(c)) for pc, c in zip(pieces, centres)]
+    blocks = list(pieces)
     if s.slim:
         before = sum(p.volume() for p in pieces)
         pieces = [_clean_bodies(slim_piece(pc, T, cavity, H, s))[0] for pc, T in zip(pieces, Ts)]
         rep.slim_saved_cm3 = round((before - sum(p.volume() for p in pieces)) / 1000, 1)
     pieces = add_pry_notches2(pieces, seam_list, H, cav_tree, s, rep)
     pieces = add_air_vents(pieces, tm, float(tm.bounds[1, 2]) - 3.0, H, s, rep)
+    if s.slim and s.raft > 0:
+        pieces = [add_mini_raft(pc, T, s, b) for pc, T, b in zip(pieces, Ts, blocks)]
 
     # export
     tms = []
@@ -1208,11 +1213,39 @@ def slim_piece(piece: mf.Manifold, T: np.ndarray, cavity: mf.Manifold, H: float,
         hull.invert()
     lid = mf.Manifold.cube([1e4, 1e4, 1e3]).translate([-5e3, -5e3, zs[ktop - 1] + layer / 2])
     out = Pm ^ (to_manifold(hull) + lid)         # the seam faces stay as they are
-    if s.raft > 0:                               # mini raft: tie the bed footprints together
-        fp = cs_to_shapely(out.slice(0.05))
-        if fp.geom_type == "MultiPolygon" and len(fp.geoms) > 1:
-            raft = extrude(fp.convex_hull.buffer(0.5, join_style=2), 0.0, float(s.raft))
-            out = out + (raft ^ Pm)              # only where the full block was: no clash with seams
+    return transform_manifold(out, np.linalg.inv(T))
+
+
+def add_mini_raft(piece: mf.Manifold, T: np.ndarray, s, block: mf.Manifold = None) -> mf.Manifold:
+    """A thin plate on the bed (s.raft mm, in the print position T) under the piece's
+    footprint, s.raft_rim wider all round, with s.raft_link-wide strips joining any
+    separate footprints (body, base band, support walls), so the first layers print
+    as one part and the small walls can't be knocked over by the nozzle."""
+    from shapely.ops import nearest_points, unary_union
+    from shapely.geometry import LineString, MultiPolygon, box
+    if s.raft <= 0:
+        return piece
+    Pm = transform_manifold(piece, T)
+    foot = cs_to_shapely(Pm.slice(min(0.1, s.raft / 2)))
+    if foot.is_empty:
+        return piece
+    parts = sorted(foot.geoms if isinstance(foot, MultiPolygon) else [foot], key=lambda g: -g.area)
+    parts = [g for g in parts if g.area > 0.05]
+    links, joined = [], [parts[0]]
+    rest = parts[1:]
+    while rest:                                   # grow a tree: join the nearest part each time
+        best = min(((unary_union(joined).distance(g), i) for i, g in enumerate(rest)))
+        g = rest.pop(best[1])
+        a, b = nearest_points(unary_union(joined), g)
+        links.append(LineString([a, b]).buffer(s.raft_link / 2, cap_style=2))
+        joined.append(g)
+    plate = unary_union([g.buffer(s.raft_rim, join_style=2) for g in parts] + links).buffer(0)
+    x0, y0, _, x1, y1, _ = Pm.bounding_box()     # stay inside the piece's outline, so the
+    plate = plate.intersection(box(x0, y0, x1, y1))  # mold's base still stands flat
+    raft = extrude(plate, 0.0, s.raft)
+    if block is not None:                         # and inside its own block: never into a neighbour
+        raft = raft ^ transform_manifold(block, T)
+    out = Pm + raft
     return transform_manifold(out, np.linalg.inv(T))
 
 
@@ -1498,6 +1531,7 @@ def make_mold_planes(tm, M_model, out: Path, s: Settings, rep: Report) -> Report
         q, info = flat_print_orientation(t, cavity_tree=cav_tree)
         down = info["down"] if q is not None else _bed_direction(t, k, cells, dirs, dirs[j])[0]
         Ts[k] = (print_transform(t, down), q is not None)
+    blocks = {k: pieces[k] for k in Ts}
     if s.slim:
         before = sum(p.volume() for p in pieces)
         for k in Ts:
@@ -1505,6 +1539,9 @@ def make_mold_planes(tm, M_model, out: Path, s: Settings, rep: Report) -> Report
         rep.slim_saved_cm3 = round((before - sum(p.volume() for p in pieces)) / 1000, 1)
     pieces = add_pry_notches2(pieces, seam_list, H, cav_tree, s, rep)
     pieces = add_air_vents(pieces, tm, float(tm.bounds[1, 2]) - 3.0, H, s, rep)
+    if s.slim and s.raft > 0:
+        for k in Ts:
+            pieces[k] = add_mini_raft(pieces[k], Ts[k][0], s, blocks[k])
 
     # --- export ------------------------------------------------------------------
     tms, downs = [], []
